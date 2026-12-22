@@ -1,0 +1,79 @@
+# Release: push a tag vX.Y.Z (the version in the version file) to publish a GitHub Release.
+#  1. ci.yml runs again: the checks, then the build, which leaves WINDOWS as an artifact;
+#  2. the tag must equal the version file and CHANGELOG.md must have that version's section, which becomes the notes;
+#  3. the files get their release names, the same pattern in every Akulav repository:
+#       <repo>-X.Y.Z-windows-x64-setup.exe, <repo>-X.Y.Z-SHA256SUMS.txt
+#     (the checksums also cover GitHub's two source archives);
+#  4. the release is created with them; GitHub adds "Source code (zip)" and "Source code (tar.gz)" itself.
+# The same as in the other Akulav desktop-app repositories, without a Linux build (docs/RELEASING.md).
+name: Release
+
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+
+permissions:
+  contents: write
+
+env:
+  NAME: Fast Photo Viewer
+  WINDOWS: FastPhotoViewer-setup.exe
+
+jobs:
+  checks:
+    name: Checks and build
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+
+  release:
+    name: Release
+    needs: checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - name: Tag, version and changelog agree
+        run: bash .github/scripts/version.sh "$GITHUB_REF_NAME" > notes.md
+      - uses: actions/download-artifact@v5
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Exactly the one program file
+        run: |
+          have="$(ls dist | xargs)"
+          [ "$have" = "$WINDOWS" ] || { ls -l dist; echo "::error::the build left \"$have\", expected \"$WINDOWS\""; exit 1; }
+      - name: Release names and checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          name="${GITHUB_REPOSITORY#*/}-${GITHUB_REF_NAME#v}"
+          mkdir -p src-archives out
+          # the source archives exactly as the release page will serve them (the tag exists, so they do already)
+          for ext in tar.gz zip; do
+            curl -fsSL --retry 5 --retry-delay 3 -H "Authorization: Bearer $GH_TOKEN" -o "src-archives/$name.$ext" \
+              "https://github.com/$GITHUB_REPOSITORY/archive/refs/tags/$GITHUB_REF_NAME.$ext"
+          done
+          cp "dist/$WINDOWS" "out/$name-windows-x64-setup.exe"
+          { (cd out && sha256sum "$name-windows-x64-setup.exe")
+            (cd src-archives && sha256sum "$name.tar.gz" "$name.zip"); } > sums.txt
+          mv sums.txt "out/$name-SHA256SUMS.txt"
+          cat "out/$name-SHA256SUMS.txt"
+      - name: Downloads in the notes
+        run: |
+          name="${GITHUB_REPOSITORY#*/}-${GITHUB_REF_NAME#v}"
+          base="https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME"
+          {
+            echo
+            echo "### Downloads"
+            echo
+            echo "- Windows: [$name-windows-x64-setup.exe]($base/$name-windows-x64-setup.exe)"
+            echo "- Source code (zip, tar.gz): below"
+            echo
+            echo "[$name-SHA256SUMS.txt]($base/$name-SHA256SUMS.txt) has the SHA-256 of each; check a download with \`sha256sum -c $name-SHA256SUMS.txt --ignore-missing\`."
+          } >> notes.md
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" --verify-tag --title "$NAME $GITHUB_REF_NAME" --notes-file notes.md out/*

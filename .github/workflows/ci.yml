@@ -1,0 +1,69 @@
+# CI: checks on every push to main and every pull request (versions, Clippy, tests, the release build and its setup).
+# release.yml runs it again for a tag, and then the setup is kept as the artifact it publishes. "Version" is the same in
+# every Akulav repository (docs/RELEASING.md).
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  version:
+    name: Version
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+      - name: The version file and CHANGELOG.md agree
+        run: bash .github/scripts/version.sh
+
+  windows:
+    name: Windows x64
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+
+      - name: The setup script has the same version
+        shell: bash
+        run: |
+          v=$(bash .github/scripts/version.sh)
+          iss=$(grep -m1 '#define AppVersion "' installer/fast-photo-viewer.iss | cut -d'"' -f2)
+          [ "$iss" = "$v" ] || { echo "::error::the setup script says $iss, Cargo.toml $v (run scripts/bump-version.ps1)"; exit 1; }
+
+      - name: Clippy (no warnings)
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Test
+        run: cargo test --locked
+      - name: Build
+        run: cargo build --release --locked
+      - name: Build setup (Inno Setup)
+        shell: pwsh
+        run: |
+          choco install innosetup -y --no-progress
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer\fast-photo-viewer.iss
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+      - uses: actions/upload-artifact@v4
+        if: github.ref_type == 'tag'
+        with:
+          name: windows
+          path: installer/Output/FastPhotoViewer-setup.exe
+          if-no-files-found: error

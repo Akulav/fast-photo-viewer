@@ -1,0 +1,13 @@
+/target/
+/dist/
+/installer/Output/
+*.pdb
+*.log
+
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
+
+.claude/settings.local.json
+graphify-out/

@@ -1,0 +1,129 @@
+<div align="center">
+
+<img src="assets/icon.png" width="128" height="128" alt="Fast Photo Viewer logo">
+
+# Fast Photo Viewer
+
+**Open a photo and see it. A small, very fast photo viewer for Windows, made by Akulav**
+
+No bloat. No telemetry. No ads. It never touches the network.
+
+[![Version](https://img.shields.io/github/v/release/Akulav/fast-photo-viewer?style=for-the-badge&label=version&color=3a8dff)](CHANGELOG.md)
+[![Downloads](https://img.shields.io/github/downloads/Akulav/fast-photo-viewer/total?style=for-the-badge&color=f4b740)](https://github.com/Akulav/fast-photo-viewer/releases)
+[![Commits](https://img.shields.io/github/last-commit/Akulav/fast-photo-viewer/main?style=for-the-badge&label=updated)](https://github.com/Akulav/fast-photo-viewer/commits/main)
+[![Build](https://img.shields.io/github/actions/workflow/status/Akulav/fast-photo-viewer/ci.yml?branch=main&style=for-the-badge&label=build)](https://github.com/Akulav/fast-photo-viewer/actions/workflows/ci.yml)
+
+![Windows](https://img.shields.io/badge/Windows-10%20%7C%2011-0078D6?style=flat-square&logo=windows&logoColor=white)
+![Rust](https://img.shields.io/badge/made%20with-Rust-B7410E?style=flat-square&logo=rust&logoColor=white)
+![License](https://img.shields.io/badge/license-source--available-5c6270?style=flat-square)
+
+[Download](#%EF%B8%8F-download) · [Features](#-features) · [Keys](#%EF%B8%8F-keys) · [Formats](#%EF%B8%8F-formats) · [Speed](#-speed) · [Build](#%EF%B8%8F-building-from-source) · [Docs](#-documentation)
+
+### [⬇ Download the latest release](https://github.com/Akulav/fast-photo-viewer/releases/latest)
+
+<sub>Every version is a <a href="https://github.com/Akulav/fast-photo-viewer/releases">GitHub Release</a> with the setup, its source archives (.zip, .tar.gz) and their SHA-256 checksums.</sub>
+
+</div>
+
+---
+
+## ⬇️ Download
+
+| Platform | File | Notes |
+| :-- | :-- | :-- |
+| 🪟 **Windows 10 / 11** (x64) | [`fast-photo-viewer-X.Y.Z-windows-x64-setup.exe`](https://github.com/Akulav/fast-photo-viewer/releases/latest) | No admin rights needed. A newer setup updates the installed copy. |
+
+Every release also has `fast-photo-viewer-X.Y.Z-SHA256SUMS.txt`, so you can check your download. The setup is not code-signed, so Windows SmartScreen may warn about it: **More info → Run anyway**.
+
+**Make it your default:** tick *Choose which pictures open with Fast Photo Viewer* at the end of the setup, or right-click a picture in the app → **Open pictures with this app…**. Windows only lets you make that choice yourself.
+
+## ✨ Features
+
+| | |
+| --- | --- |
+| **Opens at once** | The file is decoded while the window is still being made. |
+| **Instant next picture** | The neighbours are decoded ahead of time. Hold the arrow key and fly through a folder. |
+| **Drawn by the graphics card** | Scaling, zooming and moving run on Direct3D 11. Only decoding uses the processor. |
+| **Sharp** | High-quality scaling when smaller, the exact pixels at 100%, crisp squares from 400%. |
+| **Right way up, right colours** | Follows the camera's orientation and converts colour profiles such as Display P3 to sRGB. |
+| **Animations** | GIF, WebP and PNG play, with the same memory use however long they are. |
+| **Huge pictures** | Panoramas and scans beyond 16384 pixels work. |
+| **Up to date** | New, changed and deleted files show up when you come back to the window. |
+
+What it leaves out on purpose: editing, albums, tags, accounts, cloud, update pop-ups.
+
+## ⌨️ Keys
+
+| Key | What it does |
+| --- | --- |
+| `←` `→`, `Space`, `Backspace`, mouse back / forward | Previous, next picture |
+| `Home` `End` | First, last picture |
+| Mouse wheel, `+` `-` | Zoom |
+| Double click | Whole picture ↔ 100% |
+| `0`, `1` | Whole picture, 100% |
+| Drag | Move a zoomed picture |
+| `R`, `Shift+R` | Turn right, left (the file stays as it is) |
+| `F`, `F11`, `Enter` | Full screen |
+| `Ctrl+C` | Copy the picture and the file |
+| `Ctrl+O`, or drop a file or folder | Open |
+| `E` | Show in folder |
+| `Delete` | Move to the recycle bin |
+| `F1` | Show the keys |
+| `Esc` | Leave full screen, close |
+
+A right click has the same in a menu.
+
+## 🖼️ Formats
+
+| | |
+| --- | --- |
+| **Built in, decoded in Rust** | JPEG, PNG, WebP, GIF, AVIF, HEIC / HEIF, JPEG XL, TIFF, BMP, SVG, PSD, ICO, TGA, DDS, QOI, HDR, EXR, PNM, Farbfeld |
+| **Through Windows** | JPEG XR, and camera RAW (DNG, CR2, CR3, NEF, ARW, ORF, RW2, RAF, PEF, SRW) with the free *Raw Image Extension* from the Microsoft Store |
+
+The format is read from the file's content, so a wrong extension doesn't matter. Animated AVIF and JPEG XL show their first frame, and HDR pictures are shown in normal range.
+
+## ⚡ Speed
+
+From starting the program to the picture on screen (Ryzen 9 9900X, Radeon RX 9070 XT, Windows 11, file already in the disk cache, typical of 5 runs):
+
+| Picture | Decoding | On screen |
+| --- | --: | --: |
+| WebP, 1536 × 1024 | 21 ms | 80 ms |
+| PNG, 3840 × 2160 | 53 ms | 90 ms |
+| JPEG, 6000 × 4000 (24 MP) | 43 ms | 90 ms |
+| JPEG, 12000 × 9000 (108 MP) | 170 ms | 330 ms |
+
+Most of a small picture's time is Windows starting the program and the graphics driver. Once it is open, a neighbour decoded ahead shows at the next screen refresh.
+
+Measure yours: `fast-photo-viewer.exe --time photo.jpg | Out-String` in PowerShell.
+
+## 🛠️ Building from source
+
+Needs [Rust](https://rustup.rs) with the MSVC build tools, and [Inno Setup 6](https://jrsoftware.org/isinfo.php) for the setup.
+
+```powershell
+cargo build --release     # target\release\fast-photo-viewer.exe
+cargo test
+iscc installer\fast-photo-viewer.iss
+```
+
+## 📚 Documentation
+
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): how it works inside, and why it is fast
+- [docs/RELEASING.md](docs/RELEASING.md): versions, the changelog, and how a tag becomes a GitHub Release with checksums
+- [CHANGELOG.md](CHANGELOG.md): what changed in each version
+- [CLAUDE.md](CLAUDE.md): notes for AI coding assistants working on this repo
+
+## 🙏 Credits
+
+[image](https://github.com/image-rs/image), [zune-jpeg](https://github.com/etemesi254/zune-image), [heifer](https://github.com/HarpeLm/Heifer), [jxl-oxide](https://github.com/tirr-c/jxl-oxide), [resvg](https://github.com/linebender/resvg), [moxcms](https://github.com/awxkee/moxcms), [rayon](https://github.com/rayon-rs/rayon) and [windows-rs](https://github.com/microsoft/windows-rs). Third-party components keep their own licenses.
+
+---
+
+<div align="center">
+
+**Made with ❤️ by [Akulav](https://github.com/Akulav)**
+
+<sub>© 2026 Akulav. Source-available under the <a href="LICENSE">Akulav Source-Available License</a>.</sub>
+
+</div>

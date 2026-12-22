@@ -1,0 +1,879 @@
+//! Fast Photo Viewer: the window, the keys and the mouse. See docs/ARCHITECTURE.md.
+#![windows_subsystem = "windows"]
+
+mod decode;
+mod gpu;
+mod loader;
+mod shell;
+
+use std::cell::RefCell;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::mpsc::{Receiver, channel};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
+
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Dwm::*;
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::{HSTRING, PCWSTR, w};
+
+use gpu::{Canvas, Device, Placement, Texture};
+use loader::{Entry, Loader, Message, Picture, Player, WM_WAKE};
+
+const NAME: &str = "Fast Photo Viewer";
+/// Graphics memory for the picture and its neighbours.
+const CACHE_BYTES: u64 = 1 << 30;
+const MAX_ZOOM: f32 = 64.0;
+
+const TIMER_FRAME: usize = 1;
+const TIMER_CURSOR: usize = 2;
+
+const KEYS: &[(&str, &str)] = &[
+    ("← →  Space", "Previous, next picture"),
+    ("Home  End", "First, last picture"),
+    ("Wheel  + −", "Zoom"),
+    ("Double click", "Whole picture or 100%"),
+    ("0  1", "Whole picture, 100%"),
+    ("Drag", "Move a zoomed picture"),
+    ("R  Shift R", "Turn right, left"),
+    ("F  F11", "Full screen"),
+    ("Ctrl C", "Copy"),
+    ("Ctrl O", "Open"),
+    ("E", "Show in folder"),
+    ("Delete", "Move to the recycle bin"),
+    ("Esc", "Leave full screen, close"),
+];
+
+/// Everything a key or the right-click menu can do.
+#[derive(Clone, Copy, PartialEq)]
+#[repr(usize)]
+enum Command {
+    Next = 1,
+    Previous,
+    First,
+    Last,
+    ZoomIn,
+    ZoomOut,
+    Fit,
+    Actual,
+    TurnRight,
+    TurnLeft,
+    FullScreen,
+    Copy,
+    Open,
+    ShowInFolder,
+    Delete,
+    Keys,
+    DefaultApps,
+    Escape,
+}
+
+/// The menu: `None` is a separator.
+const MENU: &[Option<(Command, PCWSTR)>] = &[
+    Some((Command::Open, w!("Open…\tCtrl+O"))),
+    Some((Command::Copy, w!("Copy\tCtrl+C"))),
+    Some((Command::ShowInFolder, w!("Show in folder\tE"))),
+    None,
+    Some((Command::TurnRight, w!("Turn right\tR"))),
+    Some((Command::TurnLeft, w!("Turn left\tShift+R"))),
+    Some((Command::FullScreen, w!("Full screen\tF"))),
+    None,
+    Some((Command::Delete, w!("Delete\tDel"))),
+    None,
+    Some((Command::Keys, w!("Keys\tF1"))),
+    Some((Command::DefaultApps, w!("Open pictures with this app…"))),
+];
+
+#[derive(Clone, Copy)]
+struct View {
+    /// Show the whole picture, whatever the window size. Otherwise `scale` and the offset count.
+    fit: bool,
+    scale: f32,
+    /// The picture's centre, from the window's centre.
+    x: f32,
+    y: f32,
+}
+
+const FIT: View = View { fit: true, scale: 1.0, x: 0.0, y: 0.0 };
+
+/// What is on screen: the current file, or the one before while the current one is still being decoded.
+struct Shown {
+    path: PathBuf,
+    picture: Rc<Result<Picture, String>>,
+}
+
+struct App {
+    hwnd: HWND,
+    canvas: Canvas,
+    loader: Loader,
+    messages: Receiver<Message>,
+    files: Vec<Entry>,
+    index: usize,
+    /// 1 when going forward, -1 backward: which neighbour to decode first.
+    direction: isize,
+    cache: Vec<(PathBuf, Rc<Result<Picture, String>>)>,
+    shown: Option<Shown>,
+    player: Option<Player>,
+    /// The animation frame on screen.
+    frame: Option<Texture>,
+    view: View,
+    turned: u8,
+    mouse: (f32, f32),
+    mouse_inside: bool,
+    dragging: bool,
+    /// The previous (-1) or next (1) button if the mouse is near (`.1`: on it).
+    arrow: Option<(i32, bool)>,
+    fullscreen: Option<WINDOWPLACEMENT>,
+    cursor_hidden: bool,
+    keys: bool,
+    started: Instant,
+    report_time: bool,
+}
+
+thread_local! {
+    static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+}
+
+/// Runs with the app's state, unless Windows is calling back into the window from inside such a call. Anything that
+/// shows other windows (dialogs, menus) or resizes this one must therefore run outside of it.
+fn with<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
+    APP.with(|app| app.try_borrow_mut().ok()?.as_mut().map(f))
+}
+
+impl App {
+    fn current(&self) -> Option<&Path> {
+        self.files.get(self.index).map(|e| e.path.as_path())
+    }
+
+    fn open(&mut self, path: &Path) {
+        let path = std::path::absolute(path).unwrap_or(path.into());
+        self.index = 0;
+        if path.is_dir() {
+            self.files = loader::list(&path);
+        } else {
+            if let Some(folder) = path.parent() {
+                self.loader.list(folder.into());
+            }
+            self.files = vec![Entry { path, modified: None }];
+        }
+        self.cache.clear();
+        self.refresh();
+    }
+
+    fn go(&mut self, index: isize, direction: isize) {
+        if !self.files.is_empty() {
+            self.index = index.rem_euclid(self.files.len() as isize) as usize;
+            self.direction = direction;
+            self.refresh();
+        }
+    }
+
+    fn step(&mut self, by: isize) {
+        self.go(self.index as isize + by, by);
+    }
+
+    /// Shows the current file if it is decoded, and decides what to keep in memory and what to decode next.
+    fn refresh(&mut self) {
+        let Some(current) = self.current().map(Path::to_path_buf) else {
+            self.cache.clear();
+            (self.shown, self.player, self.frame) = (None, None, None);
+            self.loader.want(Vec::new());
+            return self.update();
+        };
+        let cached = |cache: &[(PathBuf, Rc<Result<Picture, String>>)], path: &Path| {
+            cache.iter().find(|c| c.0 == path).map(|c| c.1.clone())
+        };
+        if let Some(picture) = cached(&self.cache, &current) {
+            self.show(current.clone(), picture);
+        }
+
+        let mut keep: Vec<PathBuf> = Vec::new();
+        let mut wanted = Vec::new();
+        let mut bytes = 0;
+        for offset in [0, 1, -1, 2, -2] {
+            let index = (self.index as isize + offset * self.direction).rem_euclid(self.files.len() as isize);
+            let path = &self.files[index as usize].path;
+            if keep.contains(path) {
+                continue;
+            }
+            keep.push(path.clone());
+            match cached(&self.cache, path).as_deref() {
+                Some(Ok(picture)) => bytes += picture.texture.bytes(),
+                Some(Err(_)) => {}
+                None => {
+                    wanted.push(path.clone());
+                    if offset == 0 {
+                        break; // the picture asked for gets the whole processor
+                    }
+                }
+            }
+            if bytes > CACHE_BYTES {
+                break;
+            }
+        }
+        if keep.len() > 1 || wanted.is_empty() {
+            self.cache.retain(|c| keep.contains(&c.0));
+        }
+        self.loader.want(wanted);
+        self.update();
+    }
+
+    fn show(&mut self, path: PathBuf, picture: Rc<Result<Picture, String>>) {
+        if let Some(shown) = &self.shown {
+            if Rc::ptr_eq(&shown.picture, &picture) {
+                return;
+            }
+            let size = |p: &Result<Picture, String>| p.as_ref().ok().map(|p| p.size);
+            // the same file saved again stays zoomed in where it was
+            if shown.path != path || size(&shown.picture) != size(&picture) {
+                (self.view, self.turned, self.dragging) = (FIT, 0, false);
+            }
+        }
+        self.frame = None;
+        self.player = matches!(&*picture, Ok(p) if p.animated).then(|| self.loader.play(path.clone()));
+        if self.player.is_some() {
+            unsafe { SetTimer(Some(self.hwnd), TIMER_FRAME, 10, None) };
+        }
+        self.shown = Some(Shown { path, picture });
+    }
+
+    fn receive(&mut self, message: Message) {
+        match message {
+            Message::Loaded { path, result } => {
+                self.loader.collected(&path);
+                self.cache.retain(|c| c.0 != path);
+                self.cache.push((path, Rc::new(result)));
+                self.refresh();
+            }
+            Message::Listing { folder, mut files } => {
+                let Some(current) = self.current().map(Path::to_path_buf) else { return };
+                if current.parent() != Some(&folder) {
+                    return; // another folder was opened meanwhile
+                }
+                // files saved again since the last listing, and those that could not be read, get another try
+                let old = std::mem::take(&mut self.files);
+                self.cache.retain(|(path, picture)| {
+                    let modified = |list: &[Entry]| list.iter().find(|e| e.path == *path).and_then(|e| e.modified);
+                    let (before, now) = (modified(&old), modified(&files));
+                    picture.is_ok() && (before.is_none() || before == now)
+                });
+                let same = |e: &Entry| e.path.as_os_str().eq_ignore_ascii_case(current.as_os_str());
+                match files.iter().position(same) {
+                    Some(i) => self.index = i,
+                    // a file without a known extension was opened on purpose; anything else is gone
+                    None if current.exists() => {
+                        files.insert(0, Entry { path: current, modified: None });
+                        self.index = 0;
+                    }
+                    None => self.index = self.index.min(files.len().saturating_sub(1)),
+                }
+                self.files = files;
+                self.refresh();
+            }
+            Message::Copied { path, result } => {
+                let picture = result.as_ref().ok().map(|d| (d, self.turn(d.turn)));
+                let _ = shell::copy(self.hwnd, &path, picture);
+            }
+        }
+    }
+
+    fn turn(&self, own: decode::Turn) -> decode::Turn {
+        decode::Turn { quarters: (own.quarters + self.turned) % 4, ..own }
+    }
+
+    fn picture(&self) -> Option<&Picture> {
+        self.shown.as_ref()?.picture.as_ref().as_ref().ok()
+    }
+
+    /// The picture's size as seen (turned), at 100%.
+    fn size(&self) -> (f32, f32) {
+        let Some(p) = self.picture() else { return (1.0, 1.0) };
+        if self.turn(p.turn).quarters % 2 == 1 { (p.size.1, p.size.0) } else { p.size }
+    }
+
+    fn fit_scale(&self) -> f32 {
+        let (w, h) = self.size();
+        (self.canvas.width / w).min(self.canvas.height / h).min(1.0)
+    }
+
+    fn scale(&self) -> f32 {
+        if self.view.fit { self.fit_scale() } else { self.view.scale }
+    }
+
+    /// Zooms so that the point `at` of the picture stays where it is.
+    fn zoom(&mut self, scale: f32, at: (f32, f32)) {
+        let (old, fit) = (self.scale(), self.fit_scale());
+        let scale = scale.min(MAX_ZOOM);
+        if scale <= fit * 1.001 {
+            self.view = FIT;
+        } else {
+            let (cx, cy) = (at.0 - self.canvas.width / 2.0, at.1 - self.canvas.height / 2.0);
+            let k = scale / old;
+            self.view = View { fit: false, scale, x: cx - (cx - self.view.x) * k, y: cy - (cy - self.view.y) * k };
+            self.clamp();
+        }
+        self.update();
+    }
+
+    /// Keeps the picture from being dragged out of the window; centres what is smaller than it.
+    fn clamp(&mut self) {
+        let (w, h) = self.size();
+        let limit = |side: f32, window: f32| ((side * self.view.scale - window) / 2.0).max(0.0);
+        let (lx, ly) = (limit(w, self.canvas.width), limit(h, self.canvas.height));
+        self.view.x = self.view.x.clamp(-lx, lx);
+        self.view.y = self.view.y.clamp(-ly, ly);
+    }
+
+    fn centre(&self) -> (f32, f32) {
+        (self.canvas.width / 2.0, self.canvas.height / 2.0)
+    }
+
+    /// Redraws and writes the title.
+    fn update(&self) {
+        let mut title = String::new();
+        if let Some(path) = self.current() {
+            title += &path.file_name().unwrap_or_default().to_string_lossy();
+            if self.picture().is_some() && self.shown.as_ref().is_some_and(|s| s.path == path) {
+                let ((w, h), percent) = (self.size(), self.scale() * 100.0);
+                title += &format!("  ·  {w:.0} × {h:.0}  ·  {percent:.0}%");
+            }
+            title += &format!("  ·  {} / {}  –  ", self.index + 1, self.files.len());
+        }
+        title += NAME;
+        unsafe {
+            let _ = SetWindowTextW(self.hwnd, &HSTRING::from(title));
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
+    }
+
+    fn paint(&mut self) {
+        if let Err(e) = self.draw() {
+            // The graphics driver was updated or crashed: everything on the card is gone, so start over.
+            let restart = self.started.elapsed() > Duration::from_secs(5);
+            if let (true, Ok(exe)) = (restart, std::env::current_exe()) {
+                let _ = std::process::Command::new(exe).args(self.current()).spawn();
+            } else {
+                fail(&e);
+            }
+            std::process::exit(1);
+        }
+        if self.report_time && self.shown.is_some() {
+            self.print_time();
+            std::process::exit(0);
+        }
+    }
+
+    fn draw(&self) -> windows::core::Result<()> {
+        let canvas = &self.canvas;
+        canvas.begin();
+        match self.shown.as_ref().map(|s| (&s.path, &*s.picture)) {
+            Some((_, Ok(p))) => {
+                let scale = self.scale();
+                let (w, h) = self.size();
+                let place = Placement {
+                    width: p.size.0 * scale,
+                    height: p.size.1 * scale,
+                    turn: self.turn(p.turn),
+                    // whole pixels, so 100% is exactly the picture's own pixels
+                    left: ((canvas.width - w * scale) / 2.0 + self.view.x).round(),
+                    top: ((canvas.height - h * scale) / 2.0 + self.view.y).round(),
+                };
+                canvas.picture(self.frame.as_ref().unwrap_or(&p.texture), &place)?;
+            }
+            Some((path, Err(e))) => {
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                canvas.message(&format!("Can’t show {name}"), e)?;
+            }
+            None if self.files.is_empty() => {
+                canvas.message("Drop a picture here", "or press Ctrl+O to open one. F1 shows all keys.")?;
+            }
+            None => {}
+        }
+        if let Some((side, hot)) = self.arrow {
+            canvas.arrow(side, hot);
+        }
+        if self.keys {
+            canvas.keys(KEYS)?;
+        }
+        canvas.end()
+    }
+
+    /// `--time`: how long the first picture took, for measuring.
+    fn print_time(&self) {
+        let mut times = [FILETIME::default(); 4];
+        let [created, exited, kernel, user] = &mut times;
+        let _ = unsafe { GetProcessTimes(GetCurrentProcess(), created, exited, kernel, user) };
+        let ticks = (created.dwHighDateTime as u64) << 32 | created.dwLowDateTime as u64;
+        let created = SystemTime::UNIX_EPOCH + Duration::from_nanos((ticks - 116_444_736_000_000_000) * 100);
+        let total = created.elapsed().unwrap_or_default().as_secs_f64() * 1000.0;
+        match &*self.shown.as_ref().unwrap().picture {
+            Ok(p) => println!("on screen {total:.0} ms after launch, decoded in {:.0} ms", p.decode_time.as_secs_f64() * 1000.0),
+            Err(e) => println!("error: {e}"),
+        }
+    }
+
+    fn next_frame(&mut self) {
+        let Some(player) = &mut self.player else {
+            let _ = unsafe { KillTimer(Some(self.hwnd), TIMER_FRAME) };
+            return;
+        };
+        let (frame, wait) = player.poll();
+        if frame.is_some() {
+            self.frame = frame;
+            let _ = unsafe { InvalidateRect(Some(self.hwnd), None, false) };
+        }
+        unsafe { SetTimer(Some(self.hwnd), TIMER_FRAME, wait.as_millis() as u32, None) };
+    }
+
+    fn mouse_moved(&mut self, x: f32, y: f32) {
+        let (dx, dy) = (x - self.mouse.0, y - self.mouse.1);
+        if self.mouse_inside && (dx, dy) == (0.0, 0.0) {
+            return; // Windows also sends this when nothing moved
+        }
+        self.mouse = (x, y);
+        if !self.mouse_inside {
+            self.mouse_inside = true;
+            let mut track = TRACKMOUSEEVENT {
+                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: self.hwnd,
+                dwHoverTime: 0,
+            };
+            let _ = unsafe { TrackMouseEvent(&mut track) };
+        }
+        if self.fullscreen.is_some() {
+            self.cursor_hidden = false;
+            unsafe { SetTimer(Some(self.hwnd), TIMER_CURSOR, 2000, None) };
+        }
+        if self.dragging {
+            self.view.x += dx;
+            self.view.y += dy;
+            self.clamp();
+            let _ = unsafe { InvalidateRect(Some(self.hwnd), None, false) };
+            return;
+        }
+        self.set_arrow(self.arrow_near(x, y));
+    }
+
+    fn arrow_near(&self, x: f32, y: f32) -> Option<(i32, bool)> {
+        if self.files.len() < 2 {
+            return None;
+        }
+        [-1, 1].into_iter().find_map(|side| {
+            let (cx, cy, r) = self.canvas.arrow_at(side);
+            let near = (x - cx).abs() < 3.0 * r;
+            near.then(|| (side, (x - cx).hypot(y - cy) <= r))
+        })
+    }
+
+    fn set_arrow(&mut self, arrow: Option<(i32, bool)>) {
+        if self.arrow != arrow {
+            self.arrow = arrow;
+            let _ = unsafe { InvalidateRect(Some(self.hwnd), None, false) };
+        }
+    }
+
+    fn removed(&mut self, path: &Path) {
+        if let Some(i) = self.files.iter().position(|e| e.path == path) {
+            self.files.remove(i);
+            self.cache.retain(|c| c.0 != path);
+            if self.index > i || self.index >= self.files.len() {
+                self.index = self.index.saturating_sub(1);
+            }
+            self.refresh();
+        }
+    }
+}
+
+fn run(hwnd: HWND, command: Command) {
+    let current = || with(|a| a.current().map(Path::to_path_buf)).flatten();
+    match command {
+        Command::Open => {
+            if let Some(path) = shell::open_dialog(hwnd) {
+                with(|a| a.open(&path));
+            }
+        }
+        Command::ShowInFolder => {
+            if let Some(path) = current() {
+                shell::show_in_folder(&path);
+            }
+        }
+        Command::Delete => {
+            if let Some(path) = current()
+                && shell::recycle(hwnd, &path)
+            {
+                with(|a| a.removed(&path));
+            }
+        }
+        Command::DefaultApps => shell::default_apps(),
+        Command::FullScreen => toggle_fullscreen(hwnd),
+        Command::Escape => {
+            if with(|a| std::mem::take(&mut a.keys)) == Some(true) {
+                with(|a| a.update());
+            } else if with(|a| a.fullscreen.is_some()) == Some(true) {
+                toggle_fullscreen(hwnd);
+            } else {
+                let _ = unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+            }
+        }
+        _ => {
+            with(|a| match command {
+                Command::Next => a.step(1),
+                Command::Previous => a.step(-1),
+                Command::First => a.go(0, 1),
+                Command::Last => a.go(-1, -1),
+                Command::ZoomIn => a.zoom(a.scale() * 1.25, a.centre()),
+                Command::ZoomOut => a.zoom(a.scale() / 1.25, a.centre()),
+                Command::Fit => a.zoom(0.0, a.centre()),
+                Command::Actual => a.zoom(1.0, a.centre()),
+                Command::TurnRight | Command::TurnLeft => {
+                    a.turned = (a.turned + if command == Command::TurnRight { 1 } else { 3 }) % 4;
+                    a.view = FIT;
+                    a.update();
+                }
+                Command::Copy => {
+                    if let Some(path) = a.current() {
+                        a.loader.copy(path.into());
+                    }
+                }
+                Command::Keys => {
+                    a.keys = !a.keys;
+                    a.update();
+                }
+                _ => {}
+            });
+        }
+    }
+}
+
+fn key(key: VIRTUAL_KEY) -> Option<Command> {
+    let down = |k: VIRTUAL_KEY| unsafe { GetKeyState(k.0 as i32) } < 0;
+    let (ctrl, shift) = (down(VK_CONTROL), down(VK_SHIFT));
+    Some(match key {
+        VK_C if ctrl => Command::Copy,
+        VK_O if ctrl => Command::Open,
+        VK_RIGHT | VK_DOWN | VK_NEXT | VK_SPACE => Command::Next,
+        VK_LEFT | VK_UP | VK_PRIOR | VK_BACK => Command::Previous,
+        VK_HOME => Command::First,
+        VK_END => Command::Last,
+        VK_OEM_PLUS | VK_ADD => Command::ZoomIn,
+        VK_OEM_MINUS | VK_SUBTRACT => Command::ZoomOut,
+        VK_0 | VK_NUMPAD0 => Command::Fit,
+        VK_1 | VK_NUMPAD1 => Command::Actual,
+        VK_DELETE => Command::Delete,
+        VK_F1 => Command::Keys,
+        VK_F11 | VK_RETURN => Command::FullScreen,
+        VK_ESCAPE => Command::Escape,
+        _ if ctrl => return None,
+        VK_R if shift => Command::TurnLeft,
+        VK_R => Command::TurnRight,
+        VK_F => Command::FullScreen,
+        VK_E => Command::ShowInFolder,
+        _ => return None,
+    })
+}
+
+fn toggle_fullscreen(hwnd: HWND) {
+    let Some(before) = with(|a| a.fullscreen.take()) else { return };
+    unsafe {
+        if let Some(place) = before {
+            SetWindowLongPtrW(hwnd, GWL_STYLE, (WS_OVERLAPPEDWINDOW | WS_VISIBLE).0 as isize);
+            let _ = SetWindowPlacement(hwnd, &place);
+            let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED;
+            let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, flags);
+            with(|a| a.cursor_hidden = false);
+            let _ = KillTimer(Some(hwnd), TIMER_CURSOR);
+        } else {
+            let mut place = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+            let mut monitor = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+            let _ = GetWindowPlacement(hwnd, &mut place);
+            let _ = GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut monitor);
+            with(|a| a.fullscreen = Some(place));
+            SetWindowLongPtrW(hwnd, GWL_STYLE, (WS_POPUP | WS_VISIBLE).0 as isize);
+            let r = monitor.rcMonitor;
+            let flags = SWP_NOOWNERZORDER | SWP_FRAMECHANGED;
+            let _ = SetWindowPos(hwnd, Some(HWND_TOP), r.left, r.top, r.right - r.left, r.bottom - r.top, flags);
+            SetTimer(Some(hwnd), TIMER_CURSOR, 2000, None);
+        }
+    }
+}
+
+fn menu(hwnd: HWND, mut at: POINT) {
+    unsafe {
+        if at.x == -1 && at.y == -1 {
+            at = POINT { x: 24, y: 24 }; // opened with the keyboard
+            let _ = ClientToScreen(hwnd, &mut at);
+        }
+        let Ok(menu) = CreatePopupMenu() else { return };
+        for item in MENU {
+            let _ = match item {
+                Some((command, label)) => AppendMenuW(menu, MF_STRING, *command as usize, *label),
+                None => AppendMenuW(menu, MF_SEPARATOR, 0, None),
+            };
+        }
+        let about = HSTRING::from(concat!("Version ", env!("CARGO_PKG_VERSION"), ", made with ♥ by Akulav"));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+        let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, &about);
+        let chosen = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, at.x, at.y, None, hwnd, None).0 as usize;
+        let _ = DestroyMenu(menu);
+        if let Some((command, _)) = MENU.iter().flatten().find(|(c, _)| *c as usize == chosen) {
+            run(hwnd, *command);
+        }
+    }
+}
+
+extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let (lx, ly) = (lparam.0 as i16 as i32, (lparam.0 >> 16) as i16 as i32);
+    let high = (wparam.0 >> 16) as i16;
+    match message {
+        WM_WAKE => {
+            with(|a| {
+                while let Ok(message) = a.messages.try_recv() {
+                    a.receive(message);
+                }
+            });
+        }
+        WM_PAINT => {
+            // validate first: anything that changes while drawing asks for another WM_PAINT
+            let _ = unsafe { ValidateRect(Some(hwnd), None) };
+            with(|a| a.paint());
+        }
+        WM_ERASEBKGND => return LRESULT(1),
+        WM_SIZE if wparam.0 != SIZE_MINIMIZED as usize => {
+            with(|a| {
+                let (width, height) = (lparam.0 as u32 & 0xffff, lparam.0 as u32 >> 16);
+                if let Err(e) = a.canvas.resize(width, height) {
+                    fail(&e);
+                    std::process::exit(1);
+                }
+                a.clamp();
+                a.set_arrow(None);
+                a.update();
+                a.paint(); // now, so the picture follows the window's edge
+            });
+        }
+        WM_DPICHANGED => {
+            with(|a| a.canvas.set_dpi((wparam.0 & 0xffff) as f32 / 96.0));
+            let r = unsafe { *(lparam.0 as *const RECT) };
+            let flags = SWP_NOZORDER | SWP_NOACTIVATE;
+            let _ = unsafe { SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, flags) };
+        }
+        WM_ACTIVATE if wparam.0 & 0xffff != 0 => {
+            // new, changed and deleted files show up when coming back to the window
+            with(|a| {
+                if a.started.elapsed() > Duration::from_secs(1)
+                    && let Some(folder) = a.current().and_then(Path::parent)
+                {
+                    a.loader.list(folder.into());
+                }
+            });
+            return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
+        }
+        WM_KEYDOWN => {
+            if let Some(command) = key(VIRTUAL_KEY(wparam.0 as u16)) {
+                run(hwnd, command);
+            }
+        }
+        WM_MOUSEWHEEL => {
+            let mut at = POINT { x: lx, y: ly };
+            let _ = unsafe { ScreenToClient(hwnd, &mut at) };
+            with(|a| a.zoom(a.scale() * 1.25f32.powf(high as f32 / 120.0), (at.x as f32, at.y as f32)));
+        }
+        WM_MOUSEMOVE => {
+            with(|a| a.mouse_moved(lx as f32, ly as f32));
+        }
+        WM_MOUSELEAVE => {
+            with(|a| {
+                a.mouse_inside = false;
+                a.set_arrow(None);
+            });
+        }
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+            with(|a| {
+                let at = (lx as f32, ly as f32);
+                a.mouse = at;
+                if let Some((side, true)) = a.arrow_near(at.0, at.1) {
+                    a.step(side as isize);
+                } else if message == WM_LBUTTONDBLCLK {
+                    let scale = if a.view.fit { 1.0 } else { 0.0 };
+                    a.zoom(scale, at);
+                } else if !a.view.fit {
+                    a.dragging = true;
+                    unsafe { SetCapture(hwnd) };
+                }
+            });
+        }
+        WM_LBUTTONUP | WM_CAPTURECHANGED => {
+            if with(|a| std::mem::take(&mut a.dragging)) == Some(true) && message == WM_LBUTTONUP {
+                let _ = unsafe { ReleaseCapture() };
+            }
+        }
+        WM_XBUTTONDOWN => {
+            run(hwnd, if high as u16 == XBUTTON1 { Command::Previous } else { Command::Next });
+            return LRESULT(1);
+        }
+        WM_CONTEXTMENU => menu(hwnd, POINT { x: lx, y: ly }),
+        WM_DROPFILES => {
+            let drop = HDROP(wparam.0 as _);
+            let mut name = vec![0u16; 32768];
+            let length = unsafe { DragQueryFileW(drop, 0, Some(&mut name)) } as usize;
+            unsafe { DragFinish(drop) };
+            let path = PathBuf::from(HSTRING::from_wide(&name[..length]).to_os_string());
+            with(|a| a.open(&path));
+            let _ = unsafe { SetForegroundWindow(hwnd) };
+        }
+        WM_TIMER if wparam.0 == TIMER_FRAME => {
+            with(|a| a.next_frame());
+        }
+        WM_TIMER if wparam.0 == TIMER_CURSOR => unsafe {
+            let _ = KillTimer(Some(hwnd), TIMER_CURSOR);
+            if with(|a| a.cursor_hidden = a.fullscreen.is_some()).is_some() && GetForegroundWindow() == hwnd {
+                SetCursor(None);
+            }
+        },
+        WM_SETCURSOR if lparam.0 as u16 as u32 == HTCLIENT && with(|a| a.cursor_hidden) == Some(true) => {
+            unsafe { SetCursor(None) };
+            return LRESULT(1);
+        }
+        WM_CLOSE => {
+            if with(|a| a.fullscreen.is_none()) == Some(true) {
+                shell::save_placement(hwnd);
+            }
+            let _ = unsafe { DestroyWindow(hwnd) };
+        }
+        WM_DESTROY => unsafe { PostQuitMessage(0) },
+        _ => return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
+    }
+    LRESULT(0)
+}
+
+fn fail(e: &windows::core::Error) {
+    let text = HSTRING::from(format!("{NAME} can’t draw on this PC: {}", e.message()));
+    unsafe { MessageBoxW(None, &text, &HSTRING::from(NAME), MB_ICONERROR) };
+}
+
+fn create_window() -> windows::core::Result<HWND> {
+    unsafe {
+        let instance: HINSTANCE = GetModuleHandleW(None)?.into();
+        let background = COLORREF((gpu::BACKGROUND & 0xff) << 16 | gpu::BACKGROUND & 0xff00 | gpu::BACKGROUND >> 16);
+        let class = WNDCLASSW {
+            style: CS_DBLCLKS,
+            lpfnWndProc: Some(window_proc),
+            hInstance: instance,
+            hIcon: LoadIconW(Some(instance), PCWSTR(1 as _)).unwrap_or_default(),
+            hCursor: LoadCursorW(None, IDC_ARROW)?,
+            hbrBackground: CreateSolidBrush(background),
+            lpszClassName: w!("FastPhotoViewer"),
+            ..Default::default()
+        };
+        RegisterClassW(&class);
+        let (name, d) = (HSTRING::from(NAME), CW_USEDEFAULT);
+        let style = WS_OVERLAPPEDWINDOW;
+        let hwnd =
+            CreateWindowExW(WS_EX_ACCEPTFILES, class.lpszClassName, &name, style, d, d, d, d, None, None, Some(instance), None)?;
+        // a dark title bar in the window's own colour (the colour: Windows 11 only)
+        let dark = windows::core::BOOL::from(true);
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, (&raw const dark).cast(), 4);
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_CAPTION_COLOR, (&raw const background).cast(), 4);
+        DragAcceptFiles(hwnd, true);
+        Ok(hwnd)
+    }
+}
+
+fn start() -> windows::core::Result<()> {
+    let started = Instant::now();
+    let mut args: Vec<_> = std::env::args_os().skip(1).collect();
+    let report_time = args.first().is_some_and(|a| a == "--time");
+    if report_time {
+        args.remove(0);
+    }
+    // The file is read and decoded while the graphics driver and the window start.
+    let device = Arc::new(OnceLock::new());
+    let (send, messages) = channel();
+    let loader = Loader::new(send, device.clone());
+    let path = args.first().map(PathBuf::from);
+    if let Some(path) = &path
+        && !path.is_dir()
+    {
+        loader.want(vec![std::path::absolute(path).unwrap_or(path.clone())]);
+    }
+    let graphics = std::thread::spawn(Device::new);
+    let hwnd = create_window()?;
+    let place = shell::load_placement();
+    if let Some(mut place) = place {
+        place.showCmd = SW_HIDE.0 as u32; // the size now, the window itself once there is something to see
+        let _ = unsafe { SetWindowPlacement(hwnd, &place) };
+    }
+    let mut client = RECT::default();
+    unsafe { GetClientRect(hwnd, &mut client)? };
+    let dpi = unsafe { GetDpiForWindow(hwnd) } as f32 / 96.0;
+    let created = graphics.join().unwrap()?;
+    let canvas = Canvas::new(&created, hwnd, client.right as u32, client.bottom as u32, dpi)?;
+    let _ = device.set(created);
+
+    let mut app = App {
+        hwnd,
+        canvas,
+        loader,
+        messages,
+        files: Vec::new(),
+        index: 0,
+        direction: 1,
+        cache: Vec::new(),
+        shown: None,
+        player: None,
+        frame: None,
+        view: FIT,
+        turned: 0,
+        mouse: (0.0, 0.0),
+        mouse_inside: false,
+        dragging: false,
+        arrow: None,
+        fullscreen: None,
+        cursor_hidden: false,
+        keys: false,
+        started,
+        report_time,
+    };
+    match &path {
+        Some(path) => app.open(path),
+        None => app.update(),
+    }
+    // Most pictures are ready within a blink: open the window with the picture in it rather than empty.
+    let deadline = Instant::now() + Duration::from_millis(200);
+    while app.shown.is_none() && !app.files.is_empty() {
+        let Ok(message) = app.messages.recv_timeout(deadline.saturating_duration_since(Instant::now())) else { break };
+        app.receive(message);
+    }
+    app.loader.attach(hwnd);
+    APP.with(|slot| *slot.borrow_mut() = Some(app));
+
+    unsafe {
+        // what arrived before `attach`
+        let _ = PostMessageW(Some(hwnd), WM_WAKE, WPARAM(0), LPARAM(0));
+        let maximized = place.is_some_and(|p| p.showCmd == SW_SHOWMAXIMIZED.0 as u32);
+        let _ = ShowWindow(hwnd, if maximized { SW_SHOWMAXIMIZED } else { SW_SHOWNORMAL });
+        let _ = SetForegroundWindow(hwnd);
+        let _ = UpdateWindow(hwnd);
+        let mut message = MSG::default();
+        while GetMessageW(&mut message, None, 0, 0).as_bool() {
+            DispatchMessageW(&message);
+        }
+    }
+    // no tidying up: Windows does it faster
+    std::process::exit(0);
+}
+
+fn main() {
+    if let Err(e) = start() {
+        fail(&e);
+    }
+}
