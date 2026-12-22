@@ -2,10 +2,13 @@
 #![windows_subsystem = "windows"]
 
 mod decode;
+mod edit;
 mod gpu;
 mod loader;
 mod shell;
+mod update;
 
+use std::io::Write;
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -25,8 +28,10 @@ use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDR
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, PCWSTR, w};
 
-use gpu::{Canvas, Device, Placement, Texture};
+use edit::{Area, Grip};
+use gpu::{Canvas, Device, Placement, SettingsRow, Texture};
 use loader::{Entry, Loader, Message, Picture, Player, WM_WAKE};
+use update::State;
 
 const NAME: &str = "Fast Photo Viewer";
 /// Graphics memory for the picture and its neighbours.
@@ -35,6 +40,7 @@ const MAX_ZOOM: f32 = 64.0;
 
 const TIMER_FRAME: usize = 1;
 const TIMER_CURSOR: usize = 2;
+const TIMER_NOTICE: usize = 3;
 
 const KEYS: &[(&str, &str)] = &[
     ("← →  Space", "Previous, next picture"),
@@ -44,11 +50,14 @@ const KEYS: &[(&str, &str)] = &[
     ("0  1", "Whole picture, 100%"),
     ("Drag", "Move a zoomed picture"),
     ("R  Shift R", "Turn right, left"),
+    ("C", "Crop"),
+    ("Ctrl S", "Save the turned or cropped copy"),
     ("F  F11", "Full screen"),
     ("Ctrl C", "Copy"),
     ("Ctrl O", "Open"),
     ("E", "Show in folder"),
     ("Delete", "Move to the recycle bin"),
+    ("S", "Settings, updates"),
     ("Esc", "Leave full screen, close"),
 ];
 
@@ -66,13 +75,15 @@ enum Command {
     Actual,
     TurnRight,
     TurnLeft,
+    Crop,
+    Save,
     FullScreen,
     Copy,
     Open,
     ShowInFolder,
     Delete,
     Keys,
-    DefaultApps,
+    Settings,
     Escape,
 }
 
@@ -84,12 +95,14 @@ const MENU: &[Option<(Command, PCWSTR)>] = &[
     None,
     Some((Command::TurnRight, w!("Turn right\tR"))),
     Some((Command::TurnLeft, w!("Turn left\tShift+R"))),
+    Some((Command::Crop, w!("Crop…\tC"))),
+    Some((Command::Save, w!("Save turned copy\tCtrl+S"))),
     Some((Command::FullScreen, w!("Full screen\tF"))),
     None,
     Some((Command::Delete, w!("Delete\tDel"))),
     None,
     Some((Command::Keys, w!("Keys\tF1"))),
-    Some((Command::DefaultApps, w!("Open pictures with this app…"))),
+    Some((Command::Settings, w!("Settings and updates…\tS"))),
 ];
 
 #[derive(Clone, Copy)]
@@ -103,6 +116,20 @@ struct View {
 }
 
 const FIT: View = View { fit: true, scale: 1.0, x: 0.0, y: 0.0 };
+
+/// The line at the bottom of the window.
+enum Notice {
+    Update(String),
+    /// The picture was turned: offer to save it.
+    Turned,
+    Text(String),
+}
+
+/// Cropping: the selection, and the drag that is changing it (what, from where, and the selection before).
+struct Crop {
+    area: Area,
+    drag: Option<(Grip, (f32, f32), Area)>,
+}
 
 /// What is on screen: the current file, or the one before while the current one is still being decoded.
 struct Shown {
@@ -134,6 +161,14 @@ struct App {
     fullscreen: Option<WINDOWPLACEMENT>,
     cursor_hidden: bool,
     keys: bool,
+    settings: bool,
+    /// The settings button under the mouse or reached with Tab.
+    button: Option<usize>,
+    not_default: Vec<&'static str>,
+    update: State,
+    notice: Option<Notice>,
+    crop: Option<Crop>,
+    saving: bool,
     started: Instant,
     report_time: bool,
 }
@@ -234,7 +269,8 @@ impl App {
             let size = |p: &Result<Picture, String>| p.as_ref().ok().map(|p| p.size);
             // the same file saved again stays zoomed in where it was
             if shown.path != path || size(&shown.picture) != size(&picture) {
-                (self.view, self.turned, self.dragging) = (FIT, 0, false);
+                (self.view, self.turned, self.dragging, self.crop) = (FIT, 0, false, None);
+                self.notice.take_if(|n| matches!(n, Notice::Turned));
             }
         }
         self.frame = None;
@@ -278,6 +314,30 @@ impl App {
                 self.files = files;
                 self.refresh();
             }
+            Message::Update(state) => {
+                let busy = matches!(self.update, State::Downloading(..) | State::Installing);
+                if busy && matches!(state, State::Available(_) | State::Current) {
+                    return; // the daily check, late
+                }
+                if let (State::Available(version), State::Unknown, false) = (&state, &self.update, self.settings) {
+                    self.notify(Notice::Update(version.clone()));
+                }
+                self.update = state;
+                self.update();
+            }
+            Message::Saved { original, result } => {
+                self.saving = false;
+                match result {
+                    Ok(path) => {
+                        if self.current() == Some(&original) {
+                            self.open(&path);
+                        }
+                        let name = path.file_name().unwrap_or_default().to_string_lossy();
+                        self.notify(Notice::Text(format!("Saved as {name}")));
+                    }
+                    Err(e) => self.notify(Notice::Text(format!("Not saved. {e}"))),
+                }
+            }
             Message::Copied { path, result } => {
                 let picture = result.as_ref().ok().map(|d| (d, self.turn(d.turn)));
                 let _ = shell::copy(self.hwnd, &path, picture);
@@ -286,7 +346,7 @@ impl App {
     }
 
     fn turn(&self, own: decode::Turn) -> decode::Turn {
-        decode::Turn { quarters: (own.quarters + self.turned) % 4, ..own }
+        own.then(self.turned)
     }
 
     fn picture(&self) -> Option<&Picture> {
@@ -301,11 +361,117 @@ impl App {
 
     fn fit_scale(&self) -> f32 {
         let (w, h) = self.size();
-        (self.canvas.width / w).min(self.canvas.height / h).min(1.0)
+        // while cropping, room to grab the edges, and for the line at the bottom
+        let (side, above) = if self.crop.is_some() { (24.0, 76.0) } else { (0.0, 0.0) };
+        let room = |length: f32, margin: f32| (length - 2.0 * margin * self.canvas.dpi).max(1.0);
+        (room(self.canvas.width, side) / w).min(room(self.canvas.height, above) / h).min(1.0)
     }
 
     fn scale(&self) -> f32 {
         if self.view.fit { self.fit_scale() } else { self.view.scale }
+    }
+
+    /// Where the picture's top-left corner is, and its scale. Whole pixels, so 100% is exactly the picture's own.
+    fn origin(&self) -> (f32, f32, f32) {
+        let ((w, h), scale) = (self.size(), self.scale());
+        let left = ((self.canvas.width - w * scale) / 2.0 + self.view.x).round();
+        let top = ((self.canvas.height - h * scale) / 2.0 + self.view.y).round();
+        (left, top, scale)
+    }
+
+    fn notify(&mut self, notice: Notice) {
+        self.notice = Some(notice);
+        unsafe { SetTimer(Some(self.hwnd), TIMER_NOTICE, 8000, None) };
+        self.update();
+    }
+
+    /// Can this picture be saved turned or cropped? Says why not.
+    fn editable(&mut self) -> bool {
+        let shown = self.shown.as_ref().is_some_and(|s| Some(s.path.as_path()) == self.current());
+        let animated = match self.picture() {
+            Some(p) if shown => p.animated,
+            _ => return false,
+        };
+        if animated {
+            self.notify(Notice::Text("Animations can’t be turned or cropped.".into()));
+        }
+        !animated && !self.saving
+    }
+
+    fn start_crop(&mut self) {
+        if self.editable() {
+            let (w, h) = self.size();
+            (self.view, self.arrow, self.notice, self.keys) = (FIT, None, None, false);
+            self.crop = Some(Crop { area: [0.0, 0.0, w, h], drag: None });
+            self.update();
+        }
+    }
+
+    /// Saves the selection, or the turned picture, as a new file.
+    fn save(&mut self) {
+        let area = self.crop.as_ref().map(|c| c.area).filter(|a| *a != [0.0, 0.0, self.size().0, self.size().1]);
+        if area.is_none() && self.turned == 0 {
+            self.crop = None;
+            return self.notify(Notice::Text("Nothing to save: turn (R) or crop (C) first.".into()));
+        }
+        let Some(path) = self.current().map(Path::to_path_buf) else { return };
+        if !self.editable() {
+            return;
+        }
+        (self.crop, self.saving) = (None, true);
+        self.notify(Notice::Text("Saving…".into()));
+        let (post, turned) = (self.loader.poster(), self.turned);
+        std::thread::spawn(move || {
+            let result = std::panic::catch_unwind(|| edit::save_copy(&path, turned, area));
+            let result = result.unwrap_or_else(|_| Err("The picture could not be read.".into()));
+            post(Message::Saved { original: path, result });
+        });
+    }
+
+    /// The mouse in the picture's own coordinates.
+    fn in_picture(&self, x: f32, y: f32) -> (f32, f32) {
+        let (left, top, scale) = self.origin();
+        ((x - left) / scale, (y - top) / scale)
+    }
+
+    fn grip(&self, x: f32, y: f32) -> Option<Grip> {
+        let (px, py) = self.in_picture(x, y);
+        edit::grip_at(self.crop.as_ref()?.area, px, py, 9.0 * self.canvas.dpi / self.scale())
+    }
+
+    fn crop_pressed(&mut self, x: f32, y: f32) {
+        let (at, grip, size) = (self.in_picture(x, y), self.grip(x, y), self.size());
+        let Some(crop) = &mut self.crop else { return };
+        let full = crop.area == [0.0, 0.0, size.0, size.1];
+        crop.drag = Some(match grip {
+            // inside the untouched full selection there is nothing to move: draw a new one
+            Some(grip) if !(full && grip == Grip { x: 0, y: 0 }) => (grip, at, crop.area),
+            _ => {
+                let (x, y) = (at.0.clamp(0.0, size.0), at.1.clamp(0.0, size.1));
+                (Grip { x: 1, y: 1 }, at, [x, y, x, y])
+            }
+        });
+        unsafe { SetCapture(self.hwnd) };
+    }
+
+    fn crop_dragged(&mut self, x: f32, y: f32) {
+        let (at, size) = (self.in_picture(x, y), self.size());
+        if let Some(Crop { area, drag: Some((grip, from, before)) }) = &mut self.crop {
+            *area = edit::drag(*before, *grip, at.0 - from.0, at.1 - from.1, size);
+            let _ = unsafe { InvalidateRect(Some(self.hwnd), None, false) };
+        }
+    }
+
+    fn crop_released(&mut self) {
+        let ((w, h), least) = (self.size(), 4.0 / self.scale());
+        if let Some(crop) = &mut self.crop {
+            crop.drag = None;
+            // a click, not a drag
+            if crop.area[2] - crop.area[0] < least.max(1.0) || crop.area[3] - crop.area[1] < least.max(1.0) {
+                crop.area = [0.0, 0.0, w, h];
+            }
+        }
+        self.update();
     }
 
     /// Zooms so that the point `at` of the picture stays where it is.
@@ -376,15 +542,13 @@ impl App {
         canvas.begin();
         match self.shown.as_ref().map(|s| (&s.path, &*s.picture)) {
             Some((_, Ok(p))) => {
-                let scale = self.scale();
-                let (w, h) = self.size();
+                let (left, top, scale) = self.origin();
                 let place = Placement {
                     width: p.size.0 * scale,
                     height: p.size.1 * scale,
                     turn: self.turn(p.turn),
-                    // whole pixels, so 100% is exactly the picture's own pixels
-                    left: ((canvas.width - w * scale) / 2.0 + self.view.x).round(),
-                    top: ((canvas.height - h * scale) / 2.0 + self.view.y).round(),
+                    left,
+                    top,
                 };
                 canvas.picture(self.frame.as_ref().unwrap_or(&p.texture), &place)?;
             }
@@ -403,6 +567,21 @@ impl App {
         if self.keys {
             canvas.keys(KEYS)?;
         }
+        if self.settings {
+            canvas.settings(&self.settings_rows(), self.button)?;
+        } else if let Some(crop) = &self.crop {
+            let (left, top, scale) = self.origin();
+            let [l, t, r, b] = crop.area;
+            canvas.selection([left + l * scale, top + t * scale, left + r * scale, top + b * scale]);
+            let (w, h) = (r.round() - l.round(), b.round() - t.round());
+            canvas.notice(&format!("{w:.0} × {h:.0}  ·  Enter saves a copy, Esc cancels"))?;
+        } else if let Some(notice) = &self.notice {
+            match notice {
+                Notice::Update(version) => canvas.notice(&format!("Version {version} is available"))?,
+                Notice::Turned => canvas.notice("Ctrl+S saves a turned copy")?,
+                Notice::Text(text) => canvas.notice(text)?,
+            }
+        }
         canvas.end()
     }
 
@@ -414,10 +593,11 @@ impl App {
         let ticks = (created.dwHighDateTime as u64) << 32 | created.dwLowDateTime as u64;
         let created = SystemTime::UNIX_EPOCH + Duration::from_nanos((ticks - 116_444_736_000_000_000) * 100);
         let total = created.elapsed().unwrap_or_default().as_secs_f64() * 1000.0;
-        match &*self.shown.as_ref().unwrap().picture {
-            Ok(p) => println!("on screen {total:.0} ms after launch, decoded in {:.0} ms", p.decode_time.as_secs_f64() * 1000.0),
-            Err(e) => println!("error: {e}"),
-        }
+        // nobody may be listening
+        let _ = match &*self.shown.as_ref().unwrap().picture {
+            Ok(p) => writeln!(std::io::stdout(), "on screen {total:.0} ms after launch, decoded in {:.0} ms", p.decode_time.as_secs_f64() * 1000.0),
+            Err(e) => writeln!(std::io::stdout(), "error: {e}"),
+        };
     }
 
     fn next_frame(&mut self) {
@@ -460,6 +640,17 @@ impl App {
             let _ = unsafe { InvalidateRect(Some(self.hwnd), None, false) };
             return;
         }
+        if self.crop.is_some() {
+            return self.crop_dragged(x, y);
+        }
+        if self.settings {
+            let button = self.canvas.settings_hit(x, y);
+            if self.button != button {
+                self.button = button;
+                let _ = unsafe { InvalidateRect(Some(self.hwnd), None, false) };
+            }
+            return;
+        }
         self.set_arrow(self.arrow_near(x, y));
     }
 
@@ -481,6 +672,76 @@ impl App {
         }
     }
 
+    fn show_settings(&mut self, show: bool) {
+        (self.settings, self.button, self.keys, self.notice) = (show, None, false, None);
+        (self.arrow, self.crop) = (None, None);
+        if show {
+            self.not_default = shell::not_default();
+        }
+        self.update();
+    }
+
+    fn settings_rows(&self) -> [SettingsRow; 3] {
+        let (all, left) = (decode::EXTENSIONS.len(), self.not_default.len());
+        let default = if left == 0 {
+            SettingsRow {
+                title: "Default photo viewer",
+                detail: "Every picture type opens with this app.".into(),
+                button: String::new(),
+                accent: false,
+            }
+        } else {
+            let mut names = self.not_default.iter().take(7).copied().collect::<Vec<_>>().join(", ");
+            if left > 7 {
+                names += &format!(" and {} more", left - 7);
+            }
+            SettingsRow {
+                title: "Default photo viewer",
+                detail: format!("Opens {} of {all} types. Pick the rest in Windows’ list: {names}.", all - left),
+                button: "Make default".into(),
+                accent: true,
+            }
+        };
+        let automatic = update::automatic();
+        let daily = SettingsRow {
+            title: "Check for updates",
+            detail: "Asks GitHub once a day. Nothing is installed without you.".into(),
+            button: if automatic { "On" } else { "Off" }.into(),
+            accent: automatic,
+        };
+        let (detail, button, accent) = match &self.update {
+            State::Unknown => ("Made with ♥ by Akulav".into(), "Check now".into(), false),
+            State::Checking => ("Asking GitHub…".into(), String::new(), false),
+            State::Current => ("This is the newest version.".into(), "Check now".into(), false),
+            State::Available(v) => (format!("Version {v} is available."), format!("Update to {v}"), true),
+            State::Downloading(v, percent) => (format!("Downloading version {v}: {percent}%"), String::new(), false),
+            State::Ready(_) | State::Installing => ("Installing…".into(), String::new(), false),
+            State::Failed(e) => (e.clone(), "Try again".into(), false),
+        };
+        [default, daily, SettingsRow { title: concat!("Version ", env!("CARGO_PKG_VERSION")), detail, button, accent }]
+    }
+
+    fn check_for_updates(&mut self) {
+        self.update = State::Checking;
+        let post = self.loader.poster();
+        std::thread::spawn(move || post(Message::Update(update::check())));
+    }
+
+    fn download_update(&mut self, version: String) {
+        self.update = State::Downloading(version.clone(), 0);
+        let post = self.loader.poster();
+        std::thread::spawn(move || {
+            let mut shown = 0;
+            let result = update::download(&version, |percent| {
+                if percent != shown {
+                    shown = percent;
+                    post(Message::Update(State::Downloading(version.clone(), percent)));
+                }
+            });
+            post(Message::Update(result.map_or_else(State::Failed, State::Ready)));
+        });
+    }
+
     fn removed(&mut self, path: &Path) {
         if let Some(i) = self.files.iter().position(|e| e.path == path) {
             self.files.remove(i);
@@ -490,6 +751,91 @@ impl App {
             }
             self.refresh();
         }
+    }
+}
+
+/// Presses a button of the settings.
+fn press(hwnd: HWND, button: usize) {
+    if with(|a| a.settings_rows()[button].button.is_empty()) != Some(false) {
+        return;
+    }
+    match button {
+        0 => shell::make_default(),
+        1 => shell::write_number(shell::AUTO_UPDATE, !update::automatic() as u32),
+        _ => match with(|a| a.update.clone()) {
+            Some(State::Available(version)) if update::installed_in().is_none() => shell::open_page(&update::page(&version)),
+            Some(State::Available(version)) => {
+                with(|a| a.download_update(version));
+            }
+            _ => {
+                with(|a| a.check_for_updates());
+            }
+        },
+    }
+    let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+}
+
+/// Runs a downloaded update and closes; the setup starts the new version.
+fn finish_update(hwnd: HWND) {
+    let ready = with(|a| {
+        let State::Ready(setup) = &a.update else { return None };
+        let setup = setup.clone();
+        a.update = State::Installing;
+        Some((setup, a.current().map(Path::to_path_buf)))
+    });
+    let Some((setup, open)) = ready.flatten() else { return };
+    match update::install(&setup, open.as_deref()) {
+        Ok(()) => {
+            let _ = unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+        }
+        Err(e) => {
+            with(|a| {
+                a.update = State::Failed(e);
+                a.update();
+            });
+        }
+    }
+}
+
+/// Keys while cropping: finish, cancel or turn.
+fn crop_key(hwnd: HWND, pressed: VIRTUAL_KEY) {
+    match (pressed, key(pressed)) {
+        (VK_RETURN, _) | (_, Some(Command::Save)) => {
+            with(|a| a.save());
+        }
+        (VK_ESCAPE, _) | (_, Some(Command::Crop)) => {
+            with(|a| {
+                a.crop = None;
+                a.update();
+            });
+        }
+        (_, Some(command @ (Command::TurnRight | Command::TurnLeft | Command::FullScreen))) => run(hwnd, command),
+        _ => {}
+    }
+}
+
+/// Keys while the settings are open. Everything else waits until they are closed.
+fn settings_key(hwnd: HWND, key: VIRTUAL_KEY) {
+    match key {
+        VK_ESCAPE | VK_S => {
+            with(|a| a.show_settings(false));
+        }
+        VK_TAB => {
+            let back = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
+            with(|a| {
+                a.button = Some(match a.button {
+                    Some(b) => (b + if back { 2 } else { 1 }) % 3,
+                    None => 0,
+                });
+                a.update();
+            });
+        }
+        VK_RETURN | VK_SPACE => {
+            if let Some(button) = with(|a| a.button).flatten() {
+                press(hwnd, button);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -513,7 +859,9 @@ fn run(hwnd: HWND, command: Command) {
                 with(|a| a.removed(&path));
             }
         }
-        Command::DefaultApps => shell::default_apps(),
+        Command::Settings => {
+            with(|a| a.show_settings(true));
+        }
         Command::FullScreen => toggle_fullscreen(hwnd),
         Command::Escape => {
             if with(|a| std::mem::take(&mut a.keys)) == Some(true) {
@@ -537,8 +885,17 @@ fn run(hwnd: HWND, command: Command) {
                 Command::TurnRight | Command::TurnLeft => {
                     a.turned = (a.turned + if command == Command::TurnRight { 1 } else { 3 }) % 4;
                     a.view = FIT;
-                    a.update();
+                    if a.crop.is_some() {
+                        a.start_crop();
+                    } else if a.turned != 0 && a.picture().is_some_and(|p| !p.animated) {
+                        a.notify(Notice::Turned);
+                    } else {
+                        a.notice = None;
+                        a.update();
+                    }
                 }
+                Command::Crop => a.start_crop(),
+                Command::Save => a.save(),
                 Command::Copy => {
                     if let Some(path) = a.current() {
                         a.loader.copy(path.into());
@@ -560,6 +917,7 @@ fn key(key: VIRTUAL_KEY) -> Option<Command> {
     Some(match key {
         VK_C if ctrl => Command::Copy,
         VK_O if ctrl => Command::Open,
+        VK_S if ctrl => Command::Save,
         VK_RIGHT | VK_DOWN | VK_NEXT | VK_SPACE => Command::Next,
         VK_LEFT | VK_UP | VK_PRIOR | VK_BACK => Command::Previous,
         VK_HOME => Command::First,
@@ -577,6 +935,8 @@ fn key(key: VIRTUAL_KEY) -> Option<Command> {
         VK_R => Command::TurnRight,
         VK_F => Command::FullScreen,
         VK_E => Command::ShowInFolder,
+        VK_S => Command::Settings,
+        VK_C => Command::Crop,
         _ => return None,
     })
 }
@@ -640,6 +1000,7 @@ extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam:
                     a.receive(message);
                 }
             });
+            finish_update(hwnd);
         }
         WM_PAINT => {
             // validate first: anything that changes while drawing asks for another WM_PAINT
@@ -647,6 +1008,12 @@ extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam:
             with(|a| a.paint());
         }
         WM_ERASEBKGND => return LRESULT(1),
+        WM_GETMINMAXINFO => {
+            // room for the settings
+            let scale = unsafe { GetDpiForWindow(hwnd) } as i32;
+            let info = unsafe { &mut *(lparam.0 as *mut MINMAXINFO) };
+            info.ptMinTrackSize = POINT { x: 620 * scale / 96, y: 420 * scale / 96 };
+        }
         WM_SIZE if wparam.0 != SIZE_MINIMIZED as usize => {
             with(|a| {
                 let (width, height) = (lparam.0 as u32 & 0xffff, lparam.0 as u32 >> 16);
@@ -674,18 +1041,27 @@ extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam:
                 {
                     a.loader.list(folder.into());
                 }
+                if a.settings {
+                    a.not_default = shell::not_default(); // maybe back from Windows' page
+                    a.update();
+                }
             });
             return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
         }
         WM_KEYDOWN => {
-            if let Some(command) = key(VIRTUAL_KEY(wparam.0 as u16)) {
+            let pressed = VIRTUAL_KEY(wparam.0 as u16);
+            if with(|a| a.settings) == Some(true) {
+                settings_key(hwnd, pressed);
+            } else if with(|a| a.crop.is_some()) == Some(true) {
+                crop_key(hwnd, pressed);
+            } else if let Some(command) = key(pressed) {
                 run(hwnd, command);
             }
         }
         WM_MOUSEWHEEL => {
             let mut at = POINT { x: lx, y: ly };
             let _ = unsafe { ScreenToClient(hwnd, &mut at) };
-            with(|a| a.zoom(a.scale() * 1.25f32.powf(high as f32 / 120.0), (at.x as f32, at.y as f32)));
+            with(|a| if a.crop.is_none() { a.zoom(a.scale() * 1.25f32.powf(high as f32 / 120.0), (at.x as f32, at.y as f32)) });
         }
         WM_MOUSEMOVE => {
             with(|a| a.mouse_moved(lx as f32, ly as f32));
@@ -695,6 +1071,36 @@ extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam:
                 a.mouse_inside = false;
                 a.set_arrow(None);
             });
+        }
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK if with(|a| a.settings) == Some(true) => {
+            let (x, y) = (lx as f32, ly as f32);
+            if let Some(button) = with(|a| a.canvas.settings_hit(x, y)).flatten() {
+                press(hwnd, button);
+            } else if with(|a| a.canvas.in_settings(x, y)) == Some(false) {
+                with(|a| a.show_settings(false));
+            }
+        }
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK if with(|a| a.crop.is_some()) == Some(true) => {
+            with(|a| {
+                let (x, y) = (lx as f32, ly as f32);
+                // the line at the bottom is also a button; a double click saves too
+                if a.canvas.in_notice(x, y) || message == WM_LBUTTONDBLCLK {
+                    a.save();
+                } else {
+                    a.crop_pressed(x, y);
+                }
+            });
+        }
+        WM_LBUTTONDOWN
+            if with(|a| a.notice.is_some() && a.canvas.in_notice(lx as f32, ly as f32)) == Some(true) =>
+        {
+            match with(|a| a.notice.take()).flatten() {
+                Some(Notice::Update(_)) => run(hwnd, Command::Settings),
+                Some(Notice::Turned) => run(hwnd, Command::Save),
+                _ => {
+                    with(|a| a.update());
+                }
+            }
         }
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
             with(|a| {
@@ -710,6 +1116,12 @@ extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam:
                     unsafe { SetCapture(hwnd) };
                 }
             });
+        }
+        WM_LBUTTONUP | WM_CAPTURECHANGED
+            if with(|a| a.crop.as_ref().is_some_and(|c| c.drag.is_some())) == Some(true) =>
+        {
+            with(|a| a.crop_released());
+            let _ = unsafe { ReleaseCapture() };
         }
         WM_LBUTTONUP | WM_CAPTURECHANGED => {
             if with(|a| std::mem::take(&mut a.dragging)) == Some(true) && message == WM_LBUTTONUP {
@@ -733,12 +1145,36 @@ extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam:
         WM_TIMER if wparam.0 == TIMER_FRAME => {
             with(|a| a.next_frame());
         }
+        WM_TIMER if wparam.0 == TIMER_NOTICE => {
+            let _ = unsafe { KillTimer(Some(hwnd), TIMER_NOTICE) };
+            with(|a| {
+                a.notice = None;
+                a.update();
+            });
+        }
         WM_TIMER if wparam.0 == TIMER_CURSOR => unsafe {
             let _ = KillTimer(Some(hwnd), TIMER_CURSOR);
             if with(|a| a.cursor_hidden = a.fullscreen.is_some()).is_some() && GetForegroundWindow() == hwnd {
                 SetCursor(None);
             }
         },
+        WM_SETCURSOR if lparam.0 as u16 as u32 == HTCLIENT && with(|a| a.crop.is_some()) == Some(true) => {
+            let mut at = POINT::default();
+            unsafe {
+                let _ = GetCursorPos(&mut at);
+                let _ = ScreenToClient(hwnd, &mut at);
+            }
+            let shape = match with(|a| a.grip(at.x as f32, at.y as f32)).flatten().map(|g| (g.x, g.y)) {
+                Some((0, 0)) => IDC_SIZEALL,
+                Some((0, _)) => IDC_SIZENS,
+                Some((_, 0)) => IDC_SIZEWE,
+                Some((x, y)) if x == y => IDC_SIZENWSE,
+                Some(_) => IDC_SIZENESW,
+                None => IDC_CROSS,
+            };
+            unsafe { SetCursor(LoadCursorW(None, shape).ok()) };
+            return LRESULT(1);
+        }
         WM_SETCURSOR if lparam.0 as u16 as u32 == HTCLIENT && with(|a| a.cursor_hidden) == Some(true) => {
             unsafe { SetCursor(None) };
             return LRESULT(1);
@@ -790,7 +1226,7 @@ fn create_window() -> windows::core::Result<HWND> {
 
 fn start() -> windows::core::Result<()> {
     let started = Instant::now();
-    let mut args: Vec<_> = std::env::args_os().skip(1).collect();
+    let mut args: Vec<_> = std::env::args_os().skip(1).filter(|a| !a.is_empty()).collect();
     let report_time = args.first().is_some_and(|a| a == "--time");
     if report_time {
         args.remove(0);
@@ -840,6 +1276,13 @@ fn start() -> windows::core::Result<()> {
         fullscreen: None,
         cursor_hidden: false,
         keys: false,
+        settings: false,
+        button: None,
+        not_default: Vec::new(),
+        update: State::Unknown,
+        notice: None,
+        crop: None,
+        saving: false,
         started,
         report_time,
     };
@@ -854,6 +1297,16 @@ fn start() -> windows::core::Result<()> {
         app.receive(message);
     }
     app.loader.attach(hwnd);
+    if !report_time {
+        let post = app.loader.poster();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(1500)); // the picture first
+            match update::daily() {
+                State::Failed(_) => {} // offline: tomorrow is fine
+                state => post(Message::Update(state)),
+            }
+        });
+    }
     APP.with(|slot| *slot.borrow_mut() = Some(app));
 
     unsafe {

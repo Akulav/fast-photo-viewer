@@ -8,7 +8,9 @@ One window, a few background threads, no framework.
 | [`src/loader.rs`](../src/loader.rs) | Background threads: decoding ahead, listing the folder, playing animations |
 | [`src/decode.rs`](../src/decode.rs) | File → sRGB pixels, one function per family of formats |
 | [`src/gpu.rs`](../src/gpu.rs) | Direct3D 11 textures and Direct2D drawing |
-| [`src/shell.rs`](../src/shell.rs) | Recycle bin, clipboard, dialogs, Explorer, remembered window position |
+| [`src/edit.rs`](../src/edit.rs) | Saving turned and cropped copies |
+| [`src/shell.rs`](../src/shell.rs) | Recycle bin, clipboard, dialogs, Explorer, default app, the registry |
+| [`src/update.rs`](../src/update.rs) | Finding, checking and installing a newer version |
 
 ## From a double click to a picture
 
@@ -32,6 +34,13 @@ One window, a few background threads, no framework.
 - Pictures wider or taller than 16384 pixels become several textures.
 - Without a usable graphics driver Windows' software renderer (WARP) takes over.
 
+## Turning and cropping
+
+- Both write a new file (`create_new`, so an existing one is never replaced). The original is only read.
+- A turned JPEG keeps its compressed pixels: only the orientation in its EXIF block changes, or a small block is added.
+- Everything else is decoded again, cut and encoded: JPEG at quality 95, PNG and WebP without loss.
+- EXIF is copied for JPEG, PNG and WebP. Its thumbnail and the maker's private block are blanked, because they can show what was cut away.
+
 ## Colours
 
 Embedded profiles (Display P3, Adobe RGB, …) are converted to sRGB. The monitor's own profile is not applied, and HDR pictures are shown in SDR.
@@ -39,6 +48,17 @@ Embedded profiles (Display P3, Adobe RGB, …) are converted to sRGB. The monito
 ## Windows codecs
 
 What the Rust decoders can't read is offered to the codecs installed in Windows. That is how camera RAW (needs *Raw Image Extension* from the Microsoft Store) and JPEG XR open.
+
+## Updates
+
+- 1.5 seconds after start, if the last check is over a day old, a thread asks `github.com/…/releases/latest` where it leads: that address holds the newest version. The answer is remembered, so other launches that day don't ask.
+- **Update** downloads `fast-photo-viewer-X.Y.Z-windows-x64-setup.exe` and `…-SHA256SUMS.txt` from that release. If the SHA-256 matches, the setup runs silently on the same folder and opens the new version with the same picture (`/LAUNCH=1 /OPEN=<picture>`).
+- A copy without the setup's uninstaller next to it (built from source) opens the release page instead.
+- The file names are part of this: installed copies look for them.
+
+## Settings
+
+`HKEY_CURRENT_USER\Software\Akulav\Fast Photo Viewer`: window position, `AutoUpdate` (0 = off), the last check and its answer. The uninstaller removes it.
 
 ## Measuring
 

@@ -6,7 +6,7 @@
 
 **Open a photo and see it. A small, very fast photo viewer for Windows, made by Akulav**
 
-No bloat. No telemetry. No ads. It never touches the network.
+No bloat. No telemetry. No ads.
 
 [![Version](https://img.shields.io/github/v/release/Akulav/fast-photo-viewer?style=for-the-badge&label=version&color=3a8dff)](CHANGELOG.md)
 [![Downloads](https://img.shields.io/github/downloads/Akulav/fast-photo-viewer/total?style=for-the-badge&color=f4b740)](https://github.com/Akulav/fast-photo-viewer/releases)
@@ -17,7 +17,7 @@ No bloat. No telemetry. No ads. It never touches the network.
 ![Rust](https://img.shields.io/badge/made%20with-Rust-B7410E?style=flat-square&logo=rust&logoColor=white)
 ![License](https://img.shields.io/badge/license-source--available-5c6270?style=flat-square)
 
-[Download](#%EF%B8%8F-download) · [Features](#-features) · [Keys](#%EF%B8%8F-keys) · [Formats](#%EF%B8%8F-formats) · [Speed](#-speed) · [Build](#%EF%B8%8F-building-from-source) · [Docs](#-documentation)
+[Download](#%EF%B8%8F-download) · [Features](#-features) · [Keys](#%EF%B8%8F-keys) · [Formats](#%EF%B8%8F-formats) · [Speed](#-speed) · [Updates](#-updates-and-privacy) · [Build](#%EF%B8%8F-building-from-source) · [Docs](#-documentation)
 
 ### [⬇ Download the latest release](https://github.com/Akulav/fast-photo-viewer/releases/latest)
 
@@ -31,11 +31,11 @@ No bloat. No telemetry. No ads. It never touches the network.
 
 | Platform | File | Notes |
 | :-- | :-- | :-- |
-| 🪟 **Windows 10 / 11** (x64) | [`fast-photo-viewer-X.Y.Z-windows-x64-setup.exe`](https://github.com/Akulav/fast-photo-viewer/releases/latest) | No admin rights needed. A newer setup updates the installed copy. |
+| 🪟 **Windows 10 / 11** (x64) | [`fast-photo-viewer-X.Y.Z-windows-x64-setup.exe`](https://github.com/Akulav/fast-photo-viewer/releases/latest) | No admin rights needed. The same file updates an installed copy. |
 
 Every release also has `fast-photo-viewer-X.Y.Z-SHA256SUMS.txt`, so you can check your download. The setup is not code-signed, so Windows SmartScreen may warn about it: **More info → Run anyway**.
 
-**Make it your default:** tick *Choose which pictures open with Fast Photo Viewer* at the end of the setup, or right-click a picture in the app → **Open pictures with this app…**. Windows only lets you make that choice yourself.
+**Make it your default:** press `S` in the app → **Make default**. Windows opens its page for Fast Photo Viewer; click each picture type there and choose the app (JPG, JPEG, PNG and WebP cover most photos). Windows only lets you make that choice yourself; the settings show which types are left.
 
 ## ✨ Features
 
@@ -48,9 +48,10 @@ Every release also has `fast-photo-viewer-X.Y.Z-SHA256SUMS.txt`, so you can chec
 | **Right way up, right colours** | Follows the camera's orientation and converts colour profiles such as Display P3 to sRGB. |
 | **Animations** | GIF, WebP and PNG play, with the same memory use however long they are. |
 | **Huge pictures** | Panoramas and scans beyond 16384 pixels work. |
+| **Turn and crop** | Saved as a new file next to the original, which is never changed. Turning a JPEG loses no quality. |
 | **Up to date** | New, changed and deleted files show up when you come back to the window. |
 
-What it leaves out on purpose: editing, albums, tags, accounts, cloud, update pop-ups.
+What it leaves out on purpose: filters and retouching, albums, tags, accounts, cloud.
 
 ## ⌨️ Keys
 
@@ -62,12 +63,15 @@ What it leaves out on purpose: editing, albums, tags, accounts, cloud, update po
 | Double click | Whole picture ↔ 100% |
 | `0`, `1` | Whole picture, 100% |
 | Drag | Move a zoomed picture |
-| `R`, `Shift+R` | Turn right, left (the file stays as it is) |
+| `R`, `Shift+R` | Turn right, left |
+| `C` | Crop: drag a selection, `Enter` saves a copy, `Esc` cancels |
+| `Ctrl+S` | Save the turned copy |
 | `F`, `F11`, `Enter` | Full screen |
 | `Ctrl+C` | Copy the picture and the file |
 | `Ctrl+O`, or drop a file or folder | Open |
 | `E` | Show in folder |
 | `Delete` | Move to the recycle bin |
+| `S` | Settings: default viewer, updates |
 | `F1` | Show the keys |
 | `Esc` | Leave full screen, close |
 
@@ -82,6 +86,8 @@ A right click has the same in a menu.
 
 The format is read from the file's content, so a wrong extension doesn't matter. Animated AVIF and JPEG XL show their first frame, and HDR pictures are shown in normal range.
 
+**Saved copies** are called `photo (edited).jpg`. JPEG, PNG, WebP, TIFF and BMP stay what they are; other photos become JPEG, and pictures with transparent parts PNG. The camera's data (date, place, lens) is kept for JPEG, PNG and WebP, without its hidden preview picture, so nothing you cut away stays in the file. Animations can't be saved.
+
 ## ⚡ Speed
 
 From starting the program to the picture on screen (Ryzen 9 9900X, Radeon RX 9070 XT, Windows 11, file already in the disk cache, typical of 5 runs):
@@ -93,9 +99,20 @@ From starting the program to the picture on screen (Ryzen 9 9900X, Radeon RX 907
 | JPEG, 6000 × 4000 (24 MP) | 43 ms | 90 ms |
 | JPEG, 12000 × 9000 (108 MP) | 170 ms | 330 ms |
 
+Opening the same files, compared with Microsoft Photos 2026.11020 already running in the background (measured from outside, until the picture is visible in the window, middle of 5 runs):
+
+| Picture | Fast Photo Viewer | Microsoft Photos |
+| --- | --: | --: |
+| WebP, 1536 × 1024 | 0.12 s | 1.10 s |
+| JPEG, 6000 × 4000 (24 MP) | 0.14 s | 1.30 s |
+
 Most of a small picture's time is Windows starting the program and the graphics driver. Once it is open, a neighbour decoded ahead shows at the next screen refresh.
 
 Measure yours: `fast-photo-viewer.exe --time photo.jpg | Out-String` in PowerShell.
+
+## 🔄 Updates and privacy
+
+Once a day the app asks GitHub whether there is a newer version; that is its only connection to the internet, and the request carries nothing about you or your pictures. Turn it off in the settings (`S`). Nothing is downloaded until you press **Update**: then the setup is checked against the release's SHA-256, installed, and your picture opens again.
 
 ## 🛠️ Building from source
 

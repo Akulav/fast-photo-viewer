@@ -3,11 +3,12 @@
 ;   iscc installer\fast-photo-viewer.iss
 ;
 ; The same file updates: run over an existing install it finds the previous folder by itself (same AppId +
-; UsePreviousAppDir) and replaces the program.
+; UsePreviousAppDir) and replaces the program. The app's own updater (src/update.rs) runs it as
+;   ...-setup.exe /SILENT /SUPPRESSMSGBOXES /NORESTART /LAUNCH=1 /DIR=<folder> /OPEN=<picture>
 
 #ifndef AppVersion
   ; scripts\bump-version.ps1 keeps this in sync with Cargo.toml
-  #define AppVersion "1.0.0"
+  #define AppVersion "1.1.0"
 #endif
 #define Name "Fast Photo Viewer"
 #define ExeName "fast-photo-viewer.exe"
@@ -92,3 +93,11 @@ Root: HKCU; Subkey: "Software\Classes\.{#Ext}\OpenWithProgids"; ValueType: strin
 [Run]
 Filename: "{app}\{#ExeName}"; Description: "{cm:LaunchProgram,{#Name}}"; Flags: nowait postinstall skipifsilent unchecked
 Filename: "ms-settings:defaultapps?registeredAppUser=Fast%20Photo%20Viewer"; Description: "Choose which pictures open with {#Name}"; Flags: shellexec nowait postinstall skipifsilent
+; an update started by the app: open the new version with the same picture
+Filename: "{app}\{#ExeName}"; Parameters: """{param:OPEN|}"""; Flags: nowait; Check: LaunchAfterUpdate
+
+[Code]
+function LaunchAfterUpdate(): Boolean;
+begin
+  Result := WizardSilent and (ExpandConstant('{param:LAUNCH|0}') = '1');
+end;

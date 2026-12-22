@@ -38,6 +38,24 @@ pub struct Turn {
     pub quarters: u8,
 }
 
+impl Turn {
+    /// This turn followed by more clockwise quarters.
+    pub fn then(self, quarters: u8) -> Self {
+        Turn { quarters: (self.quarters + quarters) % 4, ..self }
+    }
+
+    /// The stored pixel seen at (x, y), in a picture stored as w x h.
+    pub fn source(self, x: usize, y: usize, w: usize, h: usize) -> (usize, usize) {
+        let (sx, sy) = match self.quarters % 4 {
+            0 => (x, y),
+            1 => (y, h - 1 - x),
+            2 => (w - 1 - x, h - 1 - y),
+            _ => (w - 1 - y, x),
+        };
+        (if self.mirror { w - 1 - sx } else { sx }, sy)
+    }
+}
+
 impl From<Orientation> for Turn {
     fn from(o: Orientation) -> Self {
         let (mirror, quarters) = match o {

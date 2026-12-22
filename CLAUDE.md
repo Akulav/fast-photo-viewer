@@ -9,7 +9,7 @@ A photo viewer for Windows x64: Rust, Win32, Direct3D 11 / Direct2D, no UI frame
 ## Rules
 
 - **Fast and small first.** Measure with `--time <file>` before and after a change to start-up, decoding or drawing. Nothing slow on the window's thread.
-- **Basic features only.** No editing, library, tags, accounts, telemetry or network access.
+- **Basic features only.** Turning and cropping are the only edits, always saved as a new file (`src/edit.rs`): never write to the original. No library, tags, accounts or telemetry. The only network access is the update check in `src/update.rs`.
 - **Decoders are Rust**, with a licence that fits (MIT, Apache, BSD, Zlib; not GPL or AGPL). C code only as what Windows already ships.
 - Anything that shows another window or resizes this one runs outside `with(...)` in `main.rs`: Windows calls back into the window procedure.
 - A new extension goes into `EXTENSIONS` in `src/decode.rs` **and** `installer/fast-photo-viewer.iss` (a test compares them).

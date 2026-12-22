@@ -32,7 +32,7 @@ One file, it installs and updates:
 | `fast-photo-viewer-X.Y.Z-windows-x64-setup.exe` | Windows x64: Inno Setup, installs and updates |
 | `fast-photo-viewer-X.Y.Z-SHA256SUMS.txt` | SHA-256 of the setup and of the source archives |
 
-The pattern is `<repo>-X.Y.Z-<system>` in every Akulav repository. Never rename them.
+The pattern is `<repo>-X.Y.Z-<system>` in every Akulav repository. **These names are API**: installed copies download their update by name and refuse it unless it matches its line in the checksums file. Never rename them.
 
 ## Checking a download
 

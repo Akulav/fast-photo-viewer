@@ -4,6 +4,22 @@ All notable changes to Fast Photo Viewer are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-23
+
+### Added
+
+- **Settings** (`S`, or the right-click menu).
+- **Default photo viewer:** shows how many picture types open with this app and which are left, and opens the app's page in Windows' settings to choose them. Windows does not let an app do that by itself.
+- **Updates:** asks GitHub once a day for a newer version (can be turned off) or on demand. One click downloads the setup, checks its SHA-256, installs it and reopens the picture.
+
+- **Crop** (`C`): drag a selection, move it or its edges, `Enter` saves it.
+- **Save turned pictures** (`Ctrl+S`). JPEGs are turned without losing quality.
+- Both save a new file, `photo (edited).jpg`, next to the original, which is never changed.
+
+### Changed
+
+- The window has a smallest size, so the settings always fit.
+
 ## [1.0.0] - 2026-12-23
 
 The first release.

@@ -35,6 +35,8 @@ pub struct Entry {
 pub enum Message {
     Loaded { path: PathBuf, result: Result<Picture, String> },
     Listing { folder: PathBuf, files: Vec<Entry> },
+    Update(crate::update::State),
+    Saved { original: PathBuf, result: Result<PathBuf, String> },
     Copied { path: PathBuf, result: Result<Decoded, String> },
 }
 
@@ -73,7 +75,7 @@ impl Loader {
         self.window.store(hwnd.0 as isize, Ordering::SeqCst);
     }
 
-    fn poster(&self) -> impl Fn(Message) + Send + 'static {
+    pub fn poster(&self) -> impl Fn(Message) + Send + 'static {
         let (send, window) = (self.send.clone(), self.window.clone());
         move |message| {
             let _ = send.send(message);

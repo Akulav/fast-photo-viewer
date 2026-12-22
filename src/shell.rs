@@ -59,10 +59,60 @@ pub fn open_dialog(hwnd: HWND) -> Option<PathBuf> {
     }
 }
 
-/// Settings > Default apps, at this program's page.
-pub fn default_apps() {
-    let page = w!("ms-settings:defaultapps?registeredAppUser=Fast%20Photo%20Viewer");
-    unsafe { ShellExecuteW(None, w!("open"), page, None, None, SW_SHOWNORMAL) };
+pub fn open_page(address: &str) {
+    unsafe { ShellExecuteW(None, w!("open"), &HSTRING::from(address), None, None, SW_SHOWNORMAL) };
+}
+
+/// The name of our file type in the registry, the same as in the setup script.
+const PROG_ID: &str = "Akulav.FastPhotoViewer";
+
+/// The picture types that open in another app, or where Windows still asks.
+pub fn not_default() -> Vec<&'static str> {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let apps = CoCreateInstance(&ApplicationAssociationRegistration, None, CLSCTX_INPROC_SERVER);
+        let Ok::<IApplicationAssociationRegistration, _>(apps) = apps else { return EXTENSIONS.to_vec() };
+        let ours = |extension: &&str| {
+            let extension = HSTRING::from(format!(".{extension}"));
+            let Ok(name) = apps.QueryCurrentDefault(&extension, AT_FILEEXTENSION, AL_EFFECTIVE) else { return false };
+            let ours = name.to_string().is_ok_and(|n| n == PROG_ID);
+            CoTaskMemFree(Some(name.0 as _));
+            ours
+        };
+        EXTENSIONS.iter().copied().filter(|e| !ours(e)).collect()
+    }
+}
+
+/// Opens the app's page in Settings > Default apps. Windows accepts a default only from there: other ways are blocked
+/// (the choice is signed) or ignored.
+pub fn make_default() {
+    register();
+    unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None) };
+    open_page("ms-settings:defaultapps?registeredAppUser=Fast%20Photo%20Viewer");
+}
+
+/// What the setup writes, for a copy that was moved or built from source.
+fn register() {
+    let Ok(exe) = std::env::current_exe() else { return };
+    let (exe, class) = (exe.display(), format!("Software\\Classes\\{PROG_ID}"));
+    let capabilities = "Software\\Akulav\\Fast Photo Viewer\\Capabilities";
+    write(&class, "", "Picture");
+    write(&format!("{class}\\DefaultIcon"), "", &format!("{exe},0"));
+    write(&format!("{class}\\shell\\open\\command"), "", &format!("\"{exe}\" \"%1\""));
+    write(capabilities, "ApplicationName", "Fast Photo Viewer");
+    write(capabilities, "ApplicationDescription", "A fast photo viewer, made by Akulav");
+    for e in EXTENSIONS {
+        write(&format!("{capabilities}\\FileAssociations"), &format!(".{e}"), PROG_ID);
+        write(&format!("Software\\Classes\\.{e}\\OpenWithProgids"), PROG_ID, "");
+    }
+    write("Software\\RegisteredApplications", "Fast Photo Viewer", capabilities);
+}
+
+fn write(key: &str, name: &str, text: &str) {
+    let data: Vec<u16> = text.encode_utf16().chain([0]).collect();
+    let (key, name) = (HSTRING::from(key), HSTRING::from(name));
+    let size = size_of_val(&data[..]) as u32;
+    let _ = unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, &key, &name, REG_SZ.0, Some(data.as_ptr().cast()), size) };
 }
 
 /// Copies the file (for Explorer, chats, mail) and the picture itself (for editors), turned as seen.
@@ -111,13 +161,7 @@ fn dib(picture: &Decoded, turn: Turn) -> Vec<u8> {
     let source = picture.pixels.rgba.as_chunks::<4>().0;
     for y in (0..th).rev() {
         for x in 0..tw {
-            let (sx, sy) = match turn.quarters % 4 {
-                0 => (x, y),
-                1 => (y, h - 1 - x),
-                2 => (w - 1 - x, h - 1 - y),
-                _ => (w - 1 - y, x),
-            };
-            let sx = if turn.mirror { w - 1 - sx } else { sx };
+            let (sx, sy) = turn.source(x, y, w, h);
             let [r, g, b, a] = source[sy * w + sx];
             let white = 255 - a;
             out.extend([b.saturating_add(white), g.saturating_add(white), r.saturating_add(white), 255]);
@@ -128,6 +172,32 @@ fn dib(picture: &Decoded, turn: Turn) -> Vec<u8> {
 
 const KEY: PCWSTR = w!("Software\\Akulav\\Fast Photo Viewer");
 const WINDOW: PCWSTR = w!("Window");
+pub const AUTO_UPDATE: PCWSTR = w!("AutoUpdate");
+pub const LAST_CHECK: PCWSTR = w!("LastUpdateCheck");
+pub const LATEST: PCWSTR = w!("LatestVersion");
+
+pub fn read_number(name: PCWSTR) -> Option<u32> {
+    let (mut value, mut size) = (0u32, 4u32);
+    let target = Some((&raw mut value).cast());
+    let read = unsafe { RegGetValueW(HKEY_CURRENT_USER, KEY, name, RRF_RT_REG_DWORD, None, target, Some(&mut size)) };
+    read.is_ok().then_some(value)
+}
+
+pub fn write_number(name: PCWSTR, value: u32) {
+    let _ = unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, KEY, name, REG_DWORD.0, Some((&raw const value).cast()), 4) };
+}
+
+pub fn read_text(name: PCWSTR) -> Option<String> {
+    let mut text = [0u16; 64];
+    let mut size = size_of_val(&text) as u32;
+    let target = Some(text.as_mut_ptr().cast());
+    let read = unsafe { RegGetValueW(HKEY_CURRENT_USER, KEY, name, RRF_RT_REG_SZ, None, target, Some(&mut size)) };
+    read.is_ok().then(|| String::from_utf16_lossy(&text[..(size as usize / 2).saturating_sub(1)]))
+}
+
+pub fn write_text(name: PCWSTR, text: &str) {
+    write(&unsafe { KEY.to_string() }.unwrap_or_default(), &unsafe { name.to_string() }.unwrap_or_default(), text);
+}
 
 pub fn save_placement(hwnd: HWND) {
     let size = size_of::<WINDOWPLACEMENT>() as u32;

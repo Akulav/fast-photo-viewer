@@ -21,6 +21,8 @@ pub const BACKGROUND: u32 = 0x0a0c11;
 const SURFACE: u32 = 0x13161d;
 const TEXT: u32 = 0xf2f4f8;
 const TEXT_DIM: u32 = 0x868d9c;
+const RAISED: u32 = 0x262b36;
+const ACCENT: u32 = 0x2d6fe8;
 
 fn color(rgb: u32, a: f32) -> D2D1_COLOR_F {
     let c = |shift: u32| (rgb >> shift & 255) as f32 / 255.0;
@@ -139,6 +141,16 @@ impl Placement {
         };
         Matrix3x2 { m11, m12, m21, m22, m31: dx + self.left, m32: dy + self.top }
     }
+}
+
+const SETTINGS_ROW: f32 = 84.0;
+
+pub struct SettingsRow {
+    pub title: &'static str,
+    pub detail: String,
+    /// Empty: nothing to press.
+    pub button: String,
+    pub accent: bool,
 }
 
 /// The window's drawing surface. Used by the window's thread only.
@@ -356,6 +368,124 @@ impl Canvas {
             }
         }
         Ok(())
+    }
+
+    /// A rounded box, smooth edges.
+    fn round_box(&self, r: D2D_RECT_F, radius: f32, rgb: u32, a: f32) {
+        let radius = radius * self.dpi;
+        unsafe {
+            self.context.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            let shape = D2D1_ROUNDED_RECT { rect: r, radiusX: radius, radiusY: radius };
+            self.context.FillRoundedRectangle(&shape, self.paint(rgb, a));
+            self.context.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+        }
+    }
+
+    /// Text in the middle of a box.
+    fn label(&self, text: &str, r: D2D_RECT_F) -> Result<()> {
+        unsafe {
+            let layout = self.layout(text, 13.0, true, r.right - r.left)?;
+            layout.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
+            let mut metrics = DWRITE_TEXT_METRICS::default();
+            layout.GetMetrics(&mut metrics)?;
+            let at = Vector2 { x: r.left, y: ((r.top + r.bottom - metrics.height) / 2.0).round() };
+            self.context.DrawTextLayout(at, &layout, self.paint(TEXT, 1.0), D2D1_DRAW_TEXT_OPTIONS_NONE);
+        }
+        Ok(())
+    }
+
+    fn settings_card(&self) -> D2D_RECT_F {
+        let (w, h) = (560.0 * self.dpi, (72.0 + SETTINGS_ROW * 3.0) * self.dpi);
+        let (x, y) = (((self.width - w) / 2.0).round(), ((self.height - h) / 2.0).round());
+        rect(x, y, x + w, y + h)
+    }
+
+    fn settings_button(&self, row: usize) -> D2D_RECT_F {
+        let (card, d) = (self.settings_card(), self.dpi);
+        let top = card.top + (64.0 + SETTINGS_ROW * row as f32 + 10.0) * d;
+        rect(card.right - 176.0 * d, top, card.right - 24.0 * d, top + 34.0 * d)
+    }
+
+    /// The row whose button is at this point.
+    pub fn settings_hit(&self, x: f32, y: f32) -> Option<usize> {
+        let inside = |r: D2D_RECT_F| (r.left..r.right).contains(&x) && (r.top..r.bottom).contains(&y);
+        (0..3).find(|row| inside(self.settings_button(*row)))
+    }
+
+    pub fn in_settings(&self, x: f32, y: f32) -> bool {
+        let r = self.settings_card();
+        (r.left..r.right).contains(&x) && (r.top..r.bottom).contains(&y)
+    }
+
+    pub fn settings(&self, rows: &[SettingsRow; 3], hot: Option<usize>) -> Result<()> {
+        let (card, d) = (self.settings_card(), self.dpi);
+        self.round_box(card, 16.0, SURFACE, 0.98);
+        let left = card.left + 24.0 * d;
+        let text = |text: &str, size, bold, y: f32, width, rgb| -> Result<()> {
+            let layout = self.layout(text, size, bold, width)?;
+            let at = Vector2 { x: left, y: y.round() };
+            unsafe { self.context.DrawTextLayout(at, &layout, self.paint(rgb, 1.0), D2D1_DRAW_TEXT_OPTIONS_NONE) };
+            Ok(())
+        };
+        text("Settings", 20.0, true, card.top + 20.0 * d, 400.0 * d, TEXT)?;
+        for (i, row) in rows.iter().enumerate() {
+            let y = card.top + (64.0 + SETTINGS_ROW * i as f32 + 8.0) * d;
+            let width = 336.0 * d;
+            text(row.title, 14.0, true, y, width, TEXT)?;
+            text(&row.detail, 13.0, false, y + 21.0 * d, width, TEXT_DIM)?;
+            if row.button.is_empty() {
+                continue;
+            }
+            let button = self.settings_button(i);
+            if hot == Some(i) {
+                let o = 2.0 * d;
+                let ring = rect(button.left - o, button.top - o, button.right + o, button.bottom + o);
+                self.round_box(ring, 12.0, TEXT, 0.55);
+            }
+            self.round_box(button, 10.0, if row.accent { ACCENT } else { RAISED }, 1.0);
+            self.label(&row.button, button)?;
+        }
+        Ok(())
+    }
+
+    /// Darkens everything outside the selection (left, top, right, bottom in the window) and draws its frame.
+    pub fn selection(&self, area: [f32; 4]) {
+        let [l, t, r, b] = area.map(f32::round);
+        let (w, h, d) = (self.width, self.height, self.dpi);
+        let fill = |r: D2D_RECT_F, rgb: u32, a: f32| unsafe { self.context.FillRectangle(&r, self.paint(rgb, a)) };
+        for shade in [rect(0.0, 0.0, w, t), rect(0.0, b, w, h), rect(0.0, t, l, b), rect(r, t, w, b)] {
+            fill(shade, BACKGROUND, 0.65);
+        }
+        let thin = d.round().max(1.0);
+        for i in 1..3 {
+            let (x, y) = ((l + (r - l) * i as f32 / 3.0).round(), (t + (b - t) * i as f32 / 3.0).round());
+            fill(rect(x, t, x + thin, b), TEXT, 0.3);
+            fill(rect(l, y, r, y + thin), TEXT, 0.3);
+        }
+        for line in [rect(l, t, r, t + thin), rect(l, b - thin, r, b), rect(l, t, l + thin, b), rect(r - thin, t, r, b)] {
+            fill(line, TEXT, 0.9);
+        }
+        let s = 5.0 * d;
+        for (x, y) in [(l, t), (r, t), (l, b), (r, b), ((l + r) / 2.0, t), ((l + r) / 2.0, b), (l, (t + b) / 2.0), (r, (t + b) / 2.0)] {
+            fill(rect(x - s, y - s, x + s, y + s), TEXT, 1.0);
+        }
+    }
+
+    fn notice_box(&self) -> D2D_RECT_F {
+        let (w, h, d) = (420.0 * self.dpi, 38.0 * self.dpi, self.dpi);
+        let (x, y) = (((self.width - w) / 2.0).round(), (self.height - h - 24.0 * d).round());
+        rect(x, y, x + w, y + h)
+    }
+
+    pub fn in_notice(&self, x: f32, y: f32) -> bool {
+        let r = self.notice_box();
+        (r.left..r.right).contains(&x) && (r.top..r.bottom).contains(&y)
+    }
+
+    /// A line at the bottom that goes away by itself.
+    pub fn notice(&self, text: &str) -> Result<()> {
+        self.round_box(self.notice_box(), 19.0, ACCENT, 0.95);
+        self.label(text, self.notice_box())
     }
 
     /// Centre and radius of the previous (-1) or next (1) button.
