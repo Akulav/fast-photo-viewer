@@ -8,7 +8,7 @@
 
 #ifndef AppVersion
   ; scripts\bump-version.ps1 keeps this in sync with Cargo.toml
-  #define AppVersion "1.1.0"
+  #define AppVersion "1.2.0"
 #endif
 #define Name "Fast Photo Viewer"
 #define ExeName "fast-photo-viewer.exe"
@@ -92,7 +92,7 @@ Root: HKCU; Subkey: "Software\Classes\.{#Ext}\OpenWithProgids"; ValueType: strin
 
 [Run]
 Filename: "{app}\{#ExeName}"; Description: "{cm:LaunchProgram,{#Name}}"; Flags: nowait postinstall skipifsilent unchecked
-Filename: "ms-settings:defaultapps?registeredAppUser=Fast%20Photo%20Viewer"; Description: "Choose which pictures open with {#Name}"; Flags: shellexec nowait postinstall skipifsilent
+Filename: "{app}\{#ExeName}"; Parameters: "--settings"; Description: "Make {#Name} the default for photos"; Flags: nowait postinstall skipifsilent
 ; an update started by the app: open the new version with the same picture
 Filename: "{app}\{#ExeName}"; Parameters: """{param:OPEN|}"""; Flags: nowait; Check: LaunchAfterUpdate
 

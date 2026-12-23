@@ -4,12 +4,14 @@
 mod decode;
 mod edit;
 mod gpu;
+mod hdr;
 mod loader;
+mod settings;
 mod shell;
 mod update;
 
-use std::io::Write;
 use std::cell::RefCell;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::mpsc::{Receiver, channel};
@@ -23,14 +25,18 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::Input::Ime::ImmDisableIME;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, PCWSTR, w};
 
 use edit::{Area, Grip};
-use gpu::{Canvas, Device, Placement, SettingsRow, Texture};
+use gpu::{Canvas, Device, Placement, Texture};
+use hdr::Screen;
 use loader::{Entry, Loader, Message, Picture, Player, WM_WAKE};
+use settings::{Action, Page, Spot, Tab};
+use shell::Preferences;
 use update::State;
 
 const NAME: &str = "Fast Photo Viewer";
@@ -41,11 +47,12 @@ const MAX_ZOOM: f32 = 64.0;
 const TIMER_FRAME: usize = 1;
 const TIMER_CURSOR: usize = 2;
 const TIMER_NOTICE: usize = 3;
+const TIMER_DEFAULTS: usize = 4;
 
 const KEYS: &[(&str, &str)] = &[
     ("← →  Space", "Previous, next picture"),
     ("Home  End", "First, last picture"),
-    ("Wheel  + −", "Zoom"),
+    ("Wheel  + −", "Zoom (Ctrl and wheel: next picture)"),
     ("Double click", "Whole picture or 100%"),
     ("0  1", "Whole picture, 100%"),
     ("Drag", "Move a zoomed picture"),
@@ -55,6 +62,7 @@ const KEYS: &[(&str, &str)] = &[
     ("F  F11", "Full screen"),
     ("Ctrl C", "Copy"),
     ("Ctrl O", "Open"),
+    ("I", "Details: size, date, camera"),
     ("E", "Show in folder"),
     ("Delete", "Move to the recycle bin"),
     ("S", "Settings, updates"),
@@ -82,6 +90,7 @@ enum Command {
     Open,
     ShowInFolder,
     Delete,
+    Details,
     Keys,
     Settings,
     Escape,
@@ -101,6 +110,7 @@ const MENU: &[Option<(Command, PCWSTR)>] = &[
     None,
     Some((Command::Delete, w!("Delete\tDel"))),
     None,
+    Some((Command::Details, w!("Details\tI"))),
     Some((Command::Keys, w!("Keys\tF1"))),
     Some((Command::Settings, w!("Settings and updates…\tS"))),
 ];
@@ -161,9 +171,17 @@ struct App {
     fullscreen: Option<WINDOWPLACEMENT>,
     cursor_hidden: bool,
     keys: bool,
-    settings: bool,
-    /// The settings button under the mouse or reached with Tab.
-    button: Option<usize>,
+    /// The open page of the settings.
+    settings: Option<Tab>,
+    /// What can be pressed on it, and what is under the mouse or reached with Tab.
+    spots: Vec<Spot>,
+    hot: Option<Action>,
+    icon: Option<Texture>,
+    preferences: Preferences,
+    /// What `I` shows.
+    details: Option<Vec<(&'static str, String)>>,
+    /// Wheel movement that did not make a whole step yet.
+    wheel: i32,
     not_default: Vec<&'static str>,
     update: State,
     notice: Option<Notice>,
@@ -171,6 +189,13 @@ struct App {
     saving: bool,
     started: Instant,
     report_time: bool,
+    browse: Option<Browse>,
+}
+
+/// `--browse`: goes through a folder as fast as it can, for measuring.
+struct Browse {
+    asked: Instant,
+    times: Vec<f64>,
 }
 
 thread_local! {
@@ -273,6 +298,7 @@ impl App {
                 self.notice.take_if(|n| matches!(n, Notice::Turned));
             }
         }
+        self.details.take_if(|_| self.shown.as_ref().is_some_and(|s| s.path != path));
         self.frame = None;
         self.player = matches!(&*picture, Ok(p) if p.animated).then(|| self.loader.play(path.clone()));
         if self.player.is_some() {
@@ -290,7 +316,9 @@ impl App {
                 self.refresh();
             }
             Message::Listing { folder, mut files } => {
-                let Some(current) = self.current().map(Path::to_path_buf) else { return };
+                let Some(current) = self.current().map(Path::to_path_buf) else {
+                    return;
+                };
                 if current.parent() != Some(&folder) {
                     return; // another folder was opened meanwhile
                 }
@@ -319,11 +347,20 @@ impl App {
                 if busy && matches!(state, State::Available(_) | State::Current) {
                     return; // the daily check, late
                 }
-                if let (State::Available(version), State::Unknown, false) = (&state, &self.update, self.settings) {
+                if let (State::Available(version), State::Unknown, false) =
+                    (&state, &self.update, self.settings.is_some())
+                {
                     self.notify(Notice::Update(version.clone()));
                 }
                 self.update = state;
                 self.update();
+            }
+            Message::Open(path) => self.open(&path),
+            Message::Details { path, rows } => {
+                if self.current() == Some(&path) {
+                    self.details = Some(rows);
+                    self.update();
+                }
             }
             Message::Saved { original, result } => {
                 self.saving = false;
@@ -355,7 +392,9 @@ impl App {
 
     /// The picture's size as seen (turned), at 100%.
     fn size(&self) -> (f32, f32) {
-        let Some(p) = self.picture() else { return (1.0, 1.0) };
+        let Some(p) = self.picture() else {
+            return (1.0, 1.0);
+        };
         if self.turn(p.turn).quarters % 2 == 1 { (p.size.1, p.size.0) } else { p.size }
     }
 
@@ -414,7 +453,9 @@ impl App {
             self.crop = None;
             return self.notify(Notice::Text("Nothing to save: turn (R) or crop (C) first.".into()));
         }
-        let Some(path) = self.current().map(Path::to_path_buf) else { return };
+        let Some(path) = self.current().map(Path::to_path_buf) else {
+            return;
+        };
         if !self.editable() {
             return;
         }
@@ -520,8 +561,18 @@ impl App {
         }
     }
 
+    fn apply_preferences(&mut self) {
+        self.canvas.background = if self.preferences.black { 0 } else { gpu::BACKGROUND };
+        self.loader.device.wait().set_window(self.hwnd, self.preferences.hdr);
+    }
+
     fn paint(&mut self) {
-        if let Err(e) = self.draw() {
+        let texture = self.frame.as_ref().or(self.picture().map(|p| &p.texture));
+        let white = texture.is_some_and(|t| t.wide).then(|| self.loader.device.wait().screen().white);
+        let drawn = self.canvas.compose_hdr(white).and_then(|_| self.draw());
+        if let Ok(spots) = drawn {
+            self.spots = spots;
+        } else if let Err(e) = drawn {
             // The graphics driver was updated or crashed: everything on the card is gone, so start over.
             let restart = self.started.elapsed() > Duration::from_secs(5);
             if let (true, Ok(exe)) = (restart, std::env::current_exe()) {
@@ -535,21 +586,19 @@ impl App {
             self.print_time();
             std::process::exit(0);
         }
+        if self.browse.is_some() && self.shown.as_ref().map(|s| s.path.as_path()) == self.current() {
+            self.browse_on();
+        }
     }
 
-    fn draw(&self) -> windows::core::Result<()> {
+    fn draw(&self) -> windows::core::Result<Vec<Spot>> {
         let canvas = &self.canvas;
         canvas.begin();
         match self.shown.as_ref().map(|s| (&s.path, &*s.picture)) {
             Some((_, Ok(p))) => {
                 let (left, top, scale) = self.origin();
-                let place = Placement {
-                    width: p.size.0 * scale,
-                    height: p.size.1 * scale,
-                    turn: self.turn(p.turn),
-                    left,
-                    top,
-                };
+                let place =
+                    Placement { width: p.size.0 * scale, height: p.size.1 * scale, turn: self.turn(p.turn), left, top };
                 canvas.picture(self.frame.as_ref().unwrap_or(&p.texture), &place)?;
             }
             Some((path, Err(e))) => {
@@ -565,10 +614,22 @@ impl App {
             canvas.arrow(side, hot);
         }
         if self.keys {
-            canvas.keys(KEYS)?;
+            canvas.list(KEYS, 180.0)?;
+        } else if let Some(rows) = &self.details {
+            canvas.list(&rows.iter().map(|r| (r.0, r.1.as_str())).collect::<Vec<_>>(), 96.0)?;
         }
-        if self.settings {
-            canvas.settings(&self.settings_rows(), self.button)?;
+        let mut spots = Vec::new();
+        if let Some(tab) = self.settings {
+            let page = Page {
+                tab,
+                hot: self.hot,
+                preferences: self.preferences,
+                screen: self.loader.device.wait().screen(),
+                not_default: &self.not_default,
+                update: &self.update,
+                icon: self.icon.as_ref(),
+            };
+            spots = settings::draw(canvas, &page)?;
         } else if let Some(crop) = &self.crop {
             let (left, top, scale) = self.origin();
             let [l, t, r, b] = crop.area;
@@ -582,7 +643,30 @@ impl App {
                 Notice::Text(text) => canvas.notice(text)?,
             }
         }
-        canvas.end()
+        canvas.end()?;
+        Ok(spots)
+    }
+
+    /// The next picture, until all were shown; then how long each took to appear.
+    fn browse_on(&mut self) {
+        let Some(browse) = &mut self.browse else {
+            return;
+        };
+        browse.times.push(browse.asked.elapsed().as_secs_f64() * 1000.0);
+        if browse.times.len() > self.files.len() {
+            let mut times = browse.times[1..].to_vec();
+            let total: f64 = times.iter().sum();
+            times.sort_by(f64::total_cmp);
+            let (count, middle, worst) = (times.len(), times[times.len() / 2], times[times.len() - 1]);
+            let speed = count as f64 / total * 1000.0;
+            let _ = writeln!(
+                std::io::stdout(),
+                "{count} pictures, {speed:.0} per second, each on screen after {middle:.0} ms (middle), {worst:.0} ms (worst)"
+            );
+            std::process::exit(0);
+        }
+        browse.asked = Instant::now();
+        self.step(1);
     }
 
     /// `--time`: how long the first picture took, for measuring.
@@ -595,7 +679,11 @@ impl App {
         let total = created.elapsed().unwrap_or_default().as_secs_f64() * 1000.0;
         // nobody may be listening
         let _ = match &*self.shown.as_ref().unwrap().picture {
-            Ok(p) => writeln!(std::io::stdout(), "on screen {total:.0} ms after launch, decoded in {:.0} ms", p.decode_time.as_secs_f64() * 1000.0),
+            Ok(p) => writeln!(
+                std::io::stdout(),
+                "on screen {total:.0} ms after launch, decoded in {:.0} ms",
+                p.decode_time.as_secs_f64() * 1000.0
+            ),
             Err(e) => writeln!(std::io::stdout(), "error: {e}"),
         };
     }
@@ -643,10 +731,10 @@ impl App {
         if self.crop.is_some() {
             return self.crop_dragged(x, y);
         }
-        if self.settings {
-            let button = self.canvas.settings_hit(x, y);
-            if self.button != button {
-                self.button = button;
+        if self.settings.is_some() {
+            let hot = settings::hit(&self.spots, x, y);
+            if self.hot != hot {
+                self.hot = hot;
                 let _ = unsafe { InvalidateRect(Some(self.hwnd), None, false) };
             }
             return;
@@ -672,53 +760,50 @@ impl App {
         }
     }
 
-    fn show_settings(&mut self, show: bool) {
-        (self.settings, self.button, self.keys, self.notice) = (show, None, false, None);
-        (self.arrow, self.crop) = (None, None);
-        if show {
+    fn show_settings(&mut self, tab: Option<Tab>) {
+        (self.settings, self.hot, self.keys, self.notice) = (tab, None, false, None);
+        (self.arrow, self.crop, self.details) = (None, None, None);
+        if tab.is_some() {
             self.not_default = shell::not_default();
+            // the ticks follow what is chosen in Windows' window next to this one
+            unsafe { SetTimer(Some(self.hwnd), TIMER_DEFAULTS, 1000, None) };
+            if self.icon.is_none() {
+                let icon = decode::decode(include_bytes!("../assets/icon.png"), "png", &|| Screen::SDR).ok();
+                self.icon = icon.and_then(|i| self.loader.device.wait().upload(&i.pixels).ok());
+            }
         }
         self.update();
     }
 
-    fn settings_rows(&self) -> [SettingsRow; 3] {
-        let (all, left) = (decode::EXTENSIONS.len(), self.not_default.len());
-        let default = if left == 0 {
-            SettingsRow {
-                title: "Default photo viewer",
-                detail: "Every picture type opens with this app.".into(),
-                button: String::new(),
-                accent: false,
-            }
-        } else {
-            let mut names = self.not_default.iter().take(7).copied().collect::<Vec<_>>().join(", ");
-            if left > 7 {
-                names += &format!(" and {} more", left - 7);
-            }
-            SettingsRow {
-                title: "Default photo viewer",
-                detail: format!("Opens {} of {all} types. Pick the rest in Windows’ list: {names}.", all - left),
-                button: "Make default".into(),
-                accent: true,
-            }
+    /// Something about the screen or the HDR setting changed: HDR pictures are made again for it.
+    fn screen_changed(&mut self) {
+        self.cache.retain(|c| !matches!(&*c.1, Ok(p) if p.hdr));
+        self.refresh();
+    }
+
+    fn check_screen(&mut self) {
+        let hdr = |c: &(PathBuf, Rc<Result<Picture, String>>)| matches!(&*c.1, Ok(p) if p.hdr);
+        // asking Windows takes a few milliseconds: only when somebody cares
+        if (self.settings.is_some() || self.cache.iter().any(hdr)) && self.loader.device.wait().screen_changed() {
+            self.screen_changed();
+        }
+    }
+
+    fn show_details(&mut self) {
+        if self.details.take().is_some() {
+            return self.update();
+        }
+        let Some(path) = self.current().map(Path::to_path_buf) else {
+            return;
         };
-        let automatic = update::automatic();
-        let daily = SettingsRow {
-            title: "Check for updates",
-            detail: "Asks GitHub once a day. Nothing is installed without you.".into(),
-            button: if automatic { "On" } else { "Off" }.into(),
-            accent: automatic,
-        };
-        let (detail, button, accent) = match &self.update {
-            State::Unknown => ("Made with ♥ by Akulav".into(), "Check now".into(), false),
-            State::Checking => ("Asking GitHub…".into(), String::new(), false),
-            State::Current => ("This is the newest version.".into(), "Check now".into(), false),
-            State::Available(v) => (format!("Version {v} is available."), format!("Update to {v}"), true),
-            State::Downloading(v, percent) => (format!("Downloading version {v}: {percent}%"), String::new(), false),
-            State::Ready(_) | State::Installing => ("Installing…".into(), String::new(), false),
-            State::Failed(e) => (e.clone(), "Try again".into(), false),
-        };
-        [default, daily, SettingsRow { title: concat!("Version ", env!("CARGO_PKG_VERSION")), detail, button, accent }]
+        let known = self.picture().filter(|_| self.shown.as_ref().is_some_and(|s| s.path == path));
+        let (size, hdr) = (known.map(|_| self.size()), known.is_some_and(|p| p.hdr));
+        self.keys = false;
+        let post = self.loader.poster();
+        std::thread::spawn(move || {
+            let rows = edit::details(&path, size, hdr);
+            post(Message::Details { path, rows });
+        });
     }
 
     fn check_for_updates(&mut self) {
@@ -754,22 +839,45 @@ impl App {
     }
 }
 
-/// Presses a button of the settings.
-fn press(hwnd: HWND, button: usize) {
-    if with(|a| a.settings_rows()[button].button.is_empty()) != Some(false) {
-        return;
-    }
-    match button {
-        0 => shell::make_default(),
-        1 => shell::write_number(shell::AUTO_UPDATE, !update::automatic() as u32),
-        _ => match with(|a| a.update.clone()) {
-            Some(State::Available(version)) if update::installed_in().is_none() => shell::open_page(&update::page(&version)),
+/// Does what a button of the settings page says.
+fn press(hwnd: HWND, action: Action) {
+    let change = |f: &dyn Fn(&mut Preferences)| {
+        with(|a| {
+            f(&mut a.preferences);
+            a.preferences.save();
+            a.apply_preferences();
+        });
+    };
+    match action {
+        Action::Tab(tab) => {
+            with(|a| a.settings = Some(tab));
+        }
+        Action::Close => {
+            with(|a| a.show_settings(None));
+        }
+        Action::Hdr => {
+            change(&|p| p.hdr = !p.hdr);
+            with(|a| a.screen_changed());
+        }
+        Action::WheelZooms(zooms) => change(&|p| p.wheel_zooms = zooms),
+        Action::FullScreen => change(&|p| p.full_screen = !p.full_screen),
+        Action::Black(black) => change(&|p| p.black = black),
+        Action::AutoUpdate => change(&|p| p.auto_update = !p.auto_update),
+        Action::MakeDefault => shell::windows_page(),
+        Action::Notes => shell::open_page(&update::page(update::VERSION)),
+        Action::Author => shell::open_page("https://github.com/Akulav"),
+        Action::Project => shell::open_page("https://github.com/Akulav/fast-photo-viewer"),
+        Action::Update => match with(|a| a.update.clone()) {
+            Some(State::Available(version)) if update::installed_in().is_none() => {
+                shell::open_page(&update::page(&version))
+            }
             Some(State::Available(version)) => {
                 with(|a| a.download_update(version));
             }
-            _ => {
+            Some(State::Unknown | State::Current | State::Failed(_)) => {
                 with(|a| a.check_for_updates());
             }
+            _ => {}
         },
     }
     let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
@@ -778,12 +886,16 @@ fn press(hwnd: HWND, button: usize) {
 /// Runs a downloaded update and closes; the setup starts the new version.
 fn finish_update(hwnd: HWND) {
     let ready = with(|a| {
-        let State::Ready(setup) = &a.update else { return None };
+        let State::Ready(setup) = &a.update else {
+            return None;
+        };
         let setup = setup.clone();
         a.update = State::Installing;
         Some((setup, a.current().map(Path::to_path_buf)))
     });
-    let Some((setup, open)) = ready.flatten() else { return };
+    let Some((setup, open)) = ready.flatten() else {
+        return;
+    };
     match update::install(&setup, open.as_deref()) {
         Ok(()) => {
             let _ = unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
@@ -817,22 +929,27 @@ fn crop_key(hwnd: HWND, pressed: VIRTUAL_KEY) {
 /// Keys while the settings are open. Everything else waits until they are closed.
 fn settings_key(hwnd: HWND, key: VIRTUAL_KEY) {
     match key {
-        VK_ESCAPE | VK_S => {
-            with(|a| a.show_settings(false));
+        VK_ESCAPE | VK_S => press(hwnd, Action::Close),
+        VK_UP | VK_DOWN => {
+            with(|a| {
+                a.settings = a.settings.map(|t| t.step(if key == VK_UP { -1 } else { 1 }));
+                a.hot = None;
+                a.update();
+            });
         }
         VK_TAB => {
             let back = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
             with(|a| {
-                a.button = Some(match a.button {
-                    Some(b) => (b + if back { 2 } else { 1 }) % 3,
-                    None => 0,
-                });
+                let count = a.spots.len().max(1);
+                let at = a.spots.iter().position(|s| Some(s.1) == a.hot);
+                let next = at.map_or(0, |i| (i + if back { count - 1 } else { 1 }) % count);
+                a.hot = a.spots.get(next).map(|s| s.1);
                 a.update();
             });
         }
         VK_RETURN | VK_SPACE => {
-            if let Some(button) = with(|a| a.button).flatten() {
-                press(hwnd, button);
+            if let Some(action) = with(|a| a.hot).flatten() {
+                press(hwnd, action);
             }
         }
         _ => {}
@@ -843,9 +960,14 @@ fn run(hwnd: HWND, command: Command) {
     let current = || with(|a| a.current().map(Path::to_path_buf)).flatten();
     match command {
         Command::Open => {
-            if let Some(path) = shell::open_dialog(hwnd) {
-                with(|a| a.open(&path));
-            }
+            let Some(post) = with(|a| a.loader.poster()) else { return };
+            let owner = hwnd.0 as isize;
+            // on a thread of its own, where text input works
+            std::thread::spawn(move || {
+                if let Some(path) = shell::open_dialog(HWND(owner as _)) {
+                    post(Message::Open(path));
+                }
+            });
         }
         Command::ShowInFolder => {
             if let Some(path) = current() {
@@ -860,13 +982,13 @@ fn run(hwnd: HWND, command: Command) {
             }
         }
         Command::Settings => {
-            with(|a| a.show_settings(true));
+            with(|a| a.show_settings(Some(Tab::Viewing)));
         }
         Command::FullScreen => toggle_fullscreen(hwnd),
         Command::Escape => {
-            if with(|a| std::mem::take(&mut a.keys)) == Some(true) {
+            if with(|a| std::mem::take(&mut a.keys) | a.details.take().is_some()) == Some(true) {
                 with(|a| a.update());
-            } else if with(|a| a.fullscreen.is_some()) == Some(true) {
+            } else if with(|a| a.fullscreen.is_some() && !a.preferences.full_screen) == Some(true) {
                 toggle_fullscreen(hwnd);
             } else {
                 let _ = unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
@@ -901,7 +1023,9 @@ fn run(hwnd: HWND, command: Command) {
                         a.loader.copy(path.into());
                     }
                 }
+                Command::Details => a.show_details(),
                 Command::Keys => {
+                    a.details = None;
                     a.keys = !a.keys;
                     a.update();
                 }
@@ -935,6 +1059,7 @@ fn key(key: VIRTUAL_KEY) -> Option<Command> {
         VK_R => Command::TurnRight,
         VK_F => Command::FullScreen,
         VK_E => Command::ShowInFolder,
+        VK_I => Command::Details,
         VK_S => Command::Settings,
         VK_C => Command::Crop,
         _ => return None,
@@ -942,7 +1067,9 @@ fn key(key: VIRTUAL_KEY) -> Option<Command> {
 }
 
 fn toggle_fullscreen(hwnd: HWND) {
-    let Some(before) = with(|a| a.fullscreen.take()) else { return };
+    let Some(before) = with(|a| a.fullscreen.take()) else {
+        return;
+    };
     unsafe {
         if let Some(place) = before {
             SetWindowLongPtrW(hwnd, GWL_STYLE, (WS_OVERLAPPEDWINDOW | WS_VISIBLE).0 as isize);
@@ -1012,7 +1139,7 @@ extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam:
             // room for the settings
             let scale = unsafe { GetDpiForWindow(hwnd) } as i32;
             let info = unsafe { &mut *(lparam.0 as *mut MINMAXINFO) };
-            info.ptMinTrackSize = POINT { x: 620 * scale / 96, y: 420 * scale / 96 };
+            info.ptMinTrackSize = POINT { x: 720 * scale / 96, y: 500 * scale / 96 };
         }
         WM_SIZE if wparam.0 != SIZE_MINIMIZED as usize => {
             with(|a| {
@@ -1041,16 +1168,21 @@ extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam:
                 {
                     a.loader.list(folder.into());
                 }
-                if a.settings {
+                a.check_screen();
+                if a.settings.is_some() {
                     a.not_default = shell::not_default(); // maybe back from Windows' page
                     a.update();
                 }
             });
             return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
         }
+        // another screen, or HDR was switched
+        WM_DISPLAYCHANGE | WM_EXITSIZEMOVE => {
+            with(|a| a.check_screen());
+        }
         WM_KEYDOWN => {
             let pressed = VIRTUAL_KEY(wparam.0 as u16);
-            if with(|a| a.settings) == Some(true) {
+            if with(|a| a.settings.is_some()) == Some(true) {
                 settings_key(hwnd, pressed);
             } else if with(|a| a.crop.is_some()) == Some(true) {
                 crop_key(hwnd, pressed);
@@ -1061,7 +1193,20 @@ extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam:
         WM_MOUSEWHEEL => {
             let mut at = POINT { x: lx, y: ly };
             let _ = unsafe { ScreenToClient(hwnd, &mut at) };
-            with(|a| if a.crop.is_none() { a.zoom(a.scale() * 1.25f32.powf(high as f32 / 120.0), (at.x as f32, at.y as f32)) });
+            let ctrl = wparam.0 & 8 != 0;
+            with(|a| {
+                if a.crop.is_some() || a.settings.is_some() {
+                } else if a.preferences.wheel_zooms != ctrl {
+                    a.zoom(a.scale() * 1.25f32.powf(high as f32 / 120.0), (at.x as f32, at.y as f32));
+                } else {
+                    a.wheel += high as i32;
+                    let steps = a.wheel / 120;
+                    if steps != 0 {
+                        a.wheel -= steps * 120;
+                        a.step(-steps as isize);
+                    }
+                }
+            });
         }
         WM_MOUSEMOVE => {
             with(|a| a.mouse_moved(lx as f32, ly as f32));
@@ -1072,12 +1217,9 @@ extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam:
                 a.set_arrow(None);
             });
         }
-        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK if with(|a| a.settings) == Some(true) => {
-            let (x, y) = (lx as f32, ly as f32);
-            if let Some(button) = with(|a| a.canvas.settings_hit(x, y)).flatten() {
-                press(hwnd, button);
-            } else if with(|a| a.canvas.in_settings(x, y)) == Some(false) {
-                with(|a| a.show_settings(false));
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK if with(|a| a.settings.is_some()) == Some(true) => {
+            if let Some(action) = with(|a| settings::hit(&a.spots, lx as f32, ly as f32)).flatten() {
+                press(hwnd, action);
             }
         }
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK if with(|a| a.crop.is_some()) == Some(true) => {
@@ -1091,11 +1233,11 @@ extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam:
                 }
             });
         }
-        WM_LBUTTONDOWN
-            if with(|a| a.notice.is_some() && a.canvas.in_notice(lx as f32, ly as f32)) == Some(true) =>
-        {
+        WM_LBUTTONDOWN if with(|a| a.notice.is_some() && a.canvas.in_notice(lx as f32, ly as f32)) == Some(true) => {
             match with(|a| a.notice.take()).flatten() {
-                Some(Notice::Update(_)) => run(hwnd, Command::Settings),
+                Some(Notice::Update(_)) => {
+                    with(|a| a.show_settings(Some(Tab::Updates)));
+                }
                 Some(Notice::Turned) => run(hwnd, Command::Save),
                 _ => {
                     with(|a| a.update());
@@ -1144,6 +1286,21 @@ extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam:
         }
         WM_TIMER if wparam.0 == TIMER_FRAME => {
             with(|a| a.next_frame());
+        }
+        WM_TIMER if wparam.0 == TIMER_DEFAULTS => {
+            with(|a| match a.settings {
+                None => {
+                    let _ = unsafe { KillTimer(Some(hwnd), TIMER_DEFAULTS) };
+                }
+                Some(Tab::Default) => {
+                    let now = shell::not_default();
+                    if a.not_default != now {
+                        a.not_default = now;
+                        a.update();
+                    }
+                }
+                _ => {}
+            });
         }
         WM_TIMER if wparam.0 == TIMER_NOTICE => {
             let _ = unsafe { KillTimer(Some(hwnd), TIMER_NOTICE) };
@@ -1213,8 +1370,20 @@ fn create_window() -> windows::core::Result<HWND> {
         RegisterClassW(&class);
         let (name, d) = (HSTRING::from(NAME), CW_USEDEFAULT);
         let style = WS_OVERLAPPEDWINDOW;
-        let hwnd =
-            CreateWindowExW(WS_EX_ACCEPTFILES, class.lpszClassName, &name, style, d, d, d, d, None, None, Some(instance), None)?;
+        let hwnd = CreateWindowExW(
+            WS_EX_ACCEPTFILES,
+            class.lpszClassName,
+            &name,
+            style,
+            d,
+            d,
+            d,
+            d,
+            None,
+            None,
+            Some(instance),
+            None,
+        )?;
         // a dark title bar in the window's own colour (the colour: Windows 11 only)
         let dark = windows::core::BOOL::from(true);
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, (&raw const dark).cast(), 4);
@@ -1226,9 +1395,12 @@ fn create_window() -> windows::core::Result<HWND> {
 
 fn start() -> windows::core::Result<()> {
     let started = Instant::now();
+    // this thread's windows take no text, and loading Windows' text input takes a seventh of the start
+    let _ = unsafe { ImmDisableIME(0) };
     let mut args: Vec<_> = std::env::args_os().skip(1).filter(|a| !a.is_empty()).collect();
-    let report_time = args.first().is_some_and(|a| a == "--time");
-    if report_time {
+    let option = args.first().and_then(|a| a.to_str()).unwrap_or_default().to_string();
+    let (report_time, browse, settings) = (option == "--time", option == "--browse", option == "--settings");
+    if report_time || browse || settings {
         args.remove(0);
     }
     // The file is read and decoded while the graphics driver and the window start.
@@ -1253,6 +1425,8 @@ fn start() -> windows::core::Result<()> {
     let dpi = unsafe { GetDpiForWindow(hwnd) } as f32 / 96.0;
     let created = graphics.join().unwrap()?;
     let canvas = Canvas::new(&created, hwnd, client.right as u32, client.bottom as u32, dpi)?;
+    let preferences = Preferences::load();
+    created.set_window(hwnd, preferences.hdr);
     let _ = device.set(created);
 
     let mut app = App {
@@ -1276,8 +1450,13 @@ fn start() -> windows::core::Result<()> {
         fullscreen: None,
         cursor_hidden: false,
         keys: false,
-        settings: false,
-        button: None,
+        settings: None,
+        spots: Vec::new(),
+        hot: None,
+        icon: None,
+        preferences,
+        details: None,
+        wheel: 0,
         not_default: Vec::new(),
         update: State::Unknown,
         notice: None,
@@ -1285,7 +1464,9 @@ fn start() -> windows::core::Result<()> {
         saving: false,
         started,
         report_time,
+        browse: browse.then(|| Browse { asked: started, times: Vec::new() }),
     };
+    app.apply_preferences();
     match &path {
         Some(path) => app.open(path),
         None => app.update(),
@@ -1293,11 +1474,16 @@ fn start() -> windows::core::Result<()> {
     // Most pictures are ready within a blink: open the window with the picture in it rather than empty.
     let deadline = Instant::now() + Duration::from_millis(200);
     while app.shown.is_none() && !app.files.is_empty() {
-        let Ok(message) = app.messages.recv_timeout(deadline.saturating_duration_since(Instant::now())) else { break };
+        let Ok(message) = app.messages.recv_timeout(deadline.saturating_duration_since(Instant::now())) else {
+            break;
+        };
         app.receive(message);
     }
     app.loader.attach(hwnd);
-    if !report_time {
+    if settings {
+        app.show_settings(Some(Tab::Default)); // the setup's last step
+    }
+    if !report_time && !browse {
         let post = app.loader.poster();
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(1500)); // the picture first
@@ -1313,7 +1499,20 @@ fn start() -> windows::core::Result<()> {
         // what arrived before `attach`
         let _ = PostMessageW(Some(hwnd), WM_WAKE, WPARAM(0), LPARAM(0));
         let maximized = place.is_some_and(|p| p.showCmd == SW_SHOWMAXIMIZED.0 as u32);
-        let _ = ShowWindow(hwnd, if maximized { SW_SHOWMAXIMIZED } else { SW_SHOWNORMAL });
+        if preferences.full_screen && path.is_some() && !report_time && !browse {
+            toggle_fullscreen(hwnd);
+        }
+        let full = with(|a| a.fullscreen.is_some()) == Some(true);
+        let _ = ShowWindow(
+            hwnd,
+            if full {
+                SW_SHOW
+            } else if maximized {
+                SW_SHOWMAXIMIZED
+            } else {
+                SW_SHOWNORMAL
+            },
+        );
         let _ = SetForegroundWindow(hwnd);
         let _ = UpdateWindow(hwnd);
         let mut message = MSG::default();

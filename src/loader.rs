@@ -14,6 +14,7 @@ use windows::core::PCWSTR;
 
 use crate::decode::{self, Decoded, Frames, Turn};
 use crate::gpu::{Device, Texture};
+use crate::hdr::Screen;
 
 pub const WM_WAKE: u32 = WM_APP;
 
@@ -23,6 +24,7 @@ pub struct Picture {
     pub size: (f32, f32),
     pub turn: Turn,
     pub animated: bool,
+    pub hdr: bool,
     pub decode_time: Duration,
 }
 
@@ -36,6 +38,9 @@ pub enum Message {
     Loaded { path: PathBuf, result: Result<Picture, String> },
     Listing { folder: PathBuf, files: Vec<Entry> },
     Update(crate::update::State),
+    /// Chosen in the Open dialog.
+    Open(PathBuf),
+    Details { path: PathBuf, rows: Vec<(&'static str, String)> },
     Saved { original: PathBuf, result: Result<PathBuf, String> },
     Copied { path: PathBuf, result: Result<Decoded, String> },
 }
@@ -49,7 +54,7 @@ struct Queue {
 
 pub struct Loader {
     queue: Arc<(Mutex<Queue>, Condvar)>,
-    device: Arc<OnceLock<Device>>,
+    pub device: Arc<OnceLock<Device>>,
     window: Arc<AtomicIsize>,
     send: Sender<Message>,
 }
@@ -75,7 +80,7 @@ impl Loader {
         self.window.store(hwnd.0 as isize, Ordering::SeqCst);
     }
 
-    pub fn poster(&self) -> impl Fn(Message) + Send + 'static {
+    pub fn poster(&self) -> impl Fn(Message) + Send + use<> {
         let (send, window) = (self.send.clone(), self.window.clone());
         move |message| {
             let _ = send.send(message);
@@ -111,7 +116,7 @@ impl Loader {
     pub fn copy(&self, path: PathBuf) {
         let post = self.poster();
         std::thread::spawn(move || {
-            let result = decode::decode_file(&path);
+            let result = decode::decode_file(&path, &|| Screen::SDR);
             post(Message::Copied { path, result });
         });
     }
@@ -140,16 +145,18 @@ fn next(queue: &(Mutex<Queue>, Condvar)) -> PathBuf {
 
 fn load(path: PathBuf, device: &OnceLock<Device>) -> Message {
     let start = Instant::now();
-    let result = decode::decode_file(&path).and_then(|d| {
+    let result = decode::decode_file(&path, &|| device.wait().screen()).and_then(|d| {
         let decode_time = start.elapsed();
         let texture = device.wait().upload(&d.pixels).map_err(|_| "The picture does not fit in graphics memory.")?;
-        Ok(Picture { texture, size: d.size, turn: d.turn, animated: d.animated, decode_time })
+        Ok(Picture { texture, size: d.size, turn: d.turn, animated: d.animated, hdr: d.hdr, decode_time })
     });
     Message::Loaded { path, result }
 }
 
 pub fn list(folder: &Path) -> Vec<Entry> {
-    let Ok(dir) = std::fs::read_dir(folder) else { return Vec::new() };
+    let Ok(dir) = std::fs::read_dir(folder) else {
+        return Vec::new();
+    };
     let mut files: Vec<(Vec<u16>, Entry)> = dir
         .flatten()
         .filter(|e| decode::is_picture(Path::new(&e.file_name())))
@@ -191,13 +198,19 @@ impl Player {
 }
 
 fn play(path: &Path, device: &OnceLock<Device>, send: &SyncSender<(Texture, Duration)>) {
-    let Ok(bytes) = std::fs::read(path) else { return };
+    let Ok(bytes) = std::fs::read(path) else {
+        return;
+    };
     let device = device.wait();
     loop {
-        let Some(frames) = Frames::new(&bytes) else { return };
+        let Some(frames) = Frames::new(&bytes) else {
+            return;
+        };
         let mut any = false;
         for (pixels, delay) in frames {
-            let Ok(texture) = device.upload(&pixels) else { return };
+            let Ok(texture) = device.upload(&pixels) else {
+                return;
+            };
             if send.send((texture, delay)).is_err() {
                 return; // another picture is shown now
             }

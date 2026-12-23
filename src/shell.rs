@@ -71,10 +71,14 @@ pub fn not_default() -> Vec<&'static str> {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let apps = CoCreateInstance(&ApplicationAssociationRegistration, None, CLSCTX_INPROC_SERVER);
-        let Ok::<IApplicationAssociationRegistration, _>(apps) = apps else { return EXTENSIONS.to_vec() };
+        let Ok::<IApplicationAssociationRegistration, _>(apps) = apps else {
+            return EXTENSIONS.to_vec();
+        };
         let ours = |extension: &&str| {
             let extension = HSTRING::from(format!(".{extension}"));
-            let Ok(name) = apps.QueryCurrentDefault(&extension, AT_FILEEXTENSION, AL_EFFECTIVE) else { return false };
+            let Ok(name) = apps.QueryCurrentDefault(&extension, AT_FILEEXTENSION, AL_EFFECTIVE) else {
+                return false;
+            };
             let ours = name.to_string().is_ok_and(|n| n == PROG_ID);
             CoTaskMemFree(Some(name.0 as _));
             ours
@@ -83,17 +87,54 @@ pub fn not_default() -> Vec<&'static str> {
     }
 }
 
-/// Opens the app's page in Settings > Default apps. Windows accepts a default only from there: other ways are blocked
-/// (the choice is signed) or ignored.
-pub fn make_default() {
+/// Opens the app's page in Settings > Default apps. Only browsers get a button for everything there; other apps are
+/// chosen type by type. Windows signs each choice and ignores or undoes any made elsewhere, and its "open with" question
+/// offers apps that ask for it no more than "Just once".
+pub fn windows_page() {
     register();
     unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None) };
     open_page("ms-settings:defaultapps?registeredAppUser=Fast%20Photo%20Viewer");
 }
 
+/// The types photos come in.
+pub const EVERYDAY: &[&str] = &["jpg", "jpeg", "png", "webp", "gif", "bmp", "tif", "tiff", "heic", "avif"];
+
+/// What the user chose on the settings page.
+#[derive(Clone, Copy, Debug)]
+pub struct Preferences {
+    pub hdr: bool,
+    /// The wheel zooms; otherwise it goes to the next picture.
+    pub wheel_zooms: bool,
+    pub full_screen: bool,
+    pub black: bool,
+    pub auto_update: bool,
+}
+
+impl Preferences {
+    const NAMES: [PCWSTR; 5] = [w!("Hdr"), w!("WheelZooms"), w!("FullScreen"), w!("Black"), w!("AutoUpdate")];
+
+    pub fn load() -> Self {
+        let get = |i: usize, default: bool| read_number(Self::NAMES[i]).map_or(default, |v| v != 0);
+        Preferences {
+            hdr: get(0, true),
+            wheel_zooms: get(1, true),
+            full_screen: get(2, false),
+            black: get(3, false),
+            auto_update: get(4, true),
+        }
+    }
+
+    pub fn save(self) {
+        let values = [self.hdr, self.wheel_zooms, self.full_screen, self.black, self.auto_update];
+        Self::NAMES.into_iter().zip(values).for_each(|(name, value)| write_number(name, value as u32));
+    }
+}
+
 /// What the setup writes, for a copy that was moved or built from source.
 fn register() {
-    let Ok(exe) = std::env::current_exe() else { return };
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
     let (exe, class) = (exe.display(), format!("Software\\Classes\\{PROG_ID}"));
     let capabilities = "Software\\Akulav\\Fast Photo Viewer\\Capabilities";
     write(&class, "", "Picture");
@@ -172,7 +213,6 @@ fn dib(picture: &Decoded, turn: Turn) -> Vec<u8> {
 
 const KEY: PCWSTR = w!("Software\\Akulav\\Fast Photo Viewer");
 const WINDOW: PCWSTR = w!("Window");
-pub const AUTO_UPDATE: PCWSTR = w!("AutoUpdate");
 pub const LAST_CHECK: PCWSTR = w!("LastUpdateCheck");
 pub const LATEST: PCWSTR = w!("LatestVersion");
 
@@ -204,7 +244,8 @@ pub fn save_placement(hwnd: HWND) {
     let mut place = WINDOWPLACEMENT { length: size, ..Default::default() };
     unsafe {
         if GetWindowPlacement(hwnd, &mut place).is_ok() {
-            let _ = RegSetKeyValueW(HKEY_CURRENT_USER, KEY, WINDOW, REG_BINARY.0, Some((&raw const place).cast()), size);
+            let _ =
+                RegSetKeyValueW(HKEY_CURRENT_USER, KEY, WINDOW, REG_BINARY.0, Some((&raw const place).cast()), size);
         }
     }
 }
@@ -228,13 +269,20 @@ mod tests {
     #[test]
     fn copies_turned() {
         let source = image::RgbaImage::from_fn(3, 2, |x, y| image::Rgba([x as u8 * 10, y as u8 * 10, 7, 255]));
-        for o in [NoTransforms, Rotate90, Rotate180, Rotate270, FlipHorizontal, FlipVertical, Rotate90FlipH, Rotate270FlipH] {
+        for o in
+            [NoTransforms, Rotate90, Rotate180, Rotate270, FlipHorizontal, FlipVertical, Rotate90FlipH, Rotate270FlipH]
+        {
             let mut want = image::DynamicImage::ImageRgba8(source.clone());
             want.apply_orientation(o);
             let want = want.into_rgba8();
-            let pixels =
-                crate::decode::Pixels { width: 3, height: 2, rgba: source.as_raw().clone(), transparent: false };
-            let picture = Decoded { pixels, size: (3.0, 2.0), turn: o.into(), animated: false };
+            let pixels = crate::decode::Pixels {
+                width: 3,
+                height: 2,
+                rgba: source.as_raw().clone(),
+                wide: false,
+                transparent: false,
+            };
+            let picture = Decoded { pixels, size: (3.0, 2.0), turn: o.into(), animated: false, hdr: false };
             let data = dib(&picture, o.into());
             let (w, h) = want.dimensions();
             assert_eq!(data[4..12], [w.to_le_bytes(), h.to_le_bytes()].concat());

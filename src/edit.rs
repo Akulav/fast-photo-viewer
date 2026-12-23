@@ -5,10 +5,13 @@ use std::path::{Path, PathBuf};
 
 use image::codecs::{jpeg::JpegEncoder, png::PngEncoder, webp::WebPEncoder};
 use image::metadata::Orientation;
-use image::{DynamicImage, ExtendedColorType, ImageDecoder, ImageEncoder, ImageFormat, ImageReader, RgbImage, RgbaImage};
+use image::{
+    DynamicImage, ExtendedColorType, ImageDecoder, ImageEncoder, ImageFormat, ImageReader, RgbImage, RgbaImage,
+};
 use rayon::prelude::*;
 
 use crate::decode::{self, Decoded, Turn};
+use crate::hdr::Screen;
 
 /// A selection in the picture as seen: left, top, right, bottom, at 100%.
 pub type Area = [f32; 4];
@@ -26,7 +29,7 @@ pub fn save_copy(path: &Path, quarters: u8, area: Option<Area>) -> Res<PathBuf> 
     {
         return write_new(path, &extension, &turned);
     }
-    let picture = decode::decode_file(path)?;
+    let picture = decode::decode_file(path, &|| Screen::SDR)?;
     if picture.animated {
         return Err("Animations can’t be turned or cropped.".into());
     }
@@ -36,9 +39,18 @@ pub fn save_copy(path: &Path, quarters: u8, area: Option<Area>) -> Res<PathBuf> 
     // the same kind of file where we can write it, else JPEG for photos and PNG for what has transparent parts
     let (format, extension) = match format {
         Some(f @ (ImageFormat::Jpeg | ImageFormat::Png | ImageFormat::WebP | ImageFormat::Bmp | ImageFormat::Tiff)) => {
-            (f, if ImageFormat::from_extension(&extension) == Some(f) { extension } else { f.extensions_str()[0].into() })
+            (
+                f,
+                if ImageFormat::from_extension(&extension) == Some(f) {
+                    extension
+                } else {
+                    f.extensions_str()[0].into()
+                },
+            )
         }
-        Some(ImageFormat::Gif | ImageFormat::Ico | ImageFormat::Qoi | ImageFormat::Tga) => (ImageFormat::Png, "png".into()),
+        Some(ImageFormat::Gif | ImageFormat::Ico | ImageFormat::Qoi | ImageFormat::Tga) => {
+            (ImageFormat::Png, "png".into())
+        }
         _ if transparent => (ImageFormat::Png, "png".into()),
         _ => (ImageFormat::Jpeg, "jpg".into()),
     };
@@ -88,7 +100,9 @@ fn cut(picture: &Decoded, quarters: u8, area: Option<Area>) -> RgbaImage {
         for (x, pixel) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let (sx, sy) = turn.source(x + left as usize, y + top as usize, w as usize, h as usize);
             let [r, g, b, a] = source[sy * w as usize + sx];
-            let straight = |v: u8| if a == 0 { 0 } else { ((v as u32 * 255 + a as u32 / 2) / a as u32).min(255) as u8 };
+            let straight = |v: u8| {
+                if a == 0 { 0 } else { ((v as u32 * 255 + a as u32 / 2) / a as u32).min(255) as u8 }
+            };
             *pixel = if a == 255 { [r, g, b, a] } else { [straight(r), straight(g), straight(b), a] };
         }
     });
@@ -100,8 +114,11 @@ fn encode(image: RgbaImage, transparent: bool, format: ImageFormat, exif: Option
     let (w, h) = image.dimensions();
     let mut out = Cursor::new(Vec::new());
     let rgb = || -> RgbImage { DynamicImage::ImageRgba8(image.clone()).into_rgb8() };
-    let (data, color) =
-        if transparent { (image.as_raw().clone(), ExtendedColorType::Rgba8) } else { (rgb().into_raw(), ExtendedColorType::Rgb8) };
+    let (data, color) = if transparent {
+        (image.as_raw().clone(), ExtendedColorType::Rgba8)
+    } else {
+        (rgb().into_raw(), ExtendedColorType::Rgb8)
+    };
     macro_rules! with_exif {
         ($encoder:expr) => {{
             let mut encoder = $encoder;
@@ -203,6 +220,76 @@ fn clean(exif: &mut [u8]) -> Option<()> {
         }
     }
     Some(())
+}
+
+/// What there is to know about a picture: the file, and what the camera wrote down.
+pub fn details(path: &Path, size: Option<(f32, f32)>, hdr: bool) -> Vec<(&'static str, String)> {
+    use std::io::Read;
+    let mut rows = vec![("Name", path.file_name().unwrap_or_default().to_string_lossy().into_owned())];
+    if let Some((w, h)) = size {
+        let hdr = if hdr { "  ·  HDR" } else { "" };
+        rows.push(("Size", format!("{w:.0} × {h:.0}  ·  {:.1} megapixels{hdr}", w * h / 1e6)));
+    }
+    if let Ok(meta) = path.metadata() {
+        let kb = meta.len() as f64 / 1024.0;
+        rows.push(("File", if kb < 1024.0 { format!("{kb:.0} KB") } else { format!("{:.1} MB", kb / 1024.0) }));
+    }
+    let mut head = Vec::new();
+    let read = std::fs::File::open(path).and_then(|f| f.take(1 << 20).read_to_end(&mut head));
+    if read.is_ok() {
+        rows.extend(camera(&mut head));
+    }
+    rows.push(("Folder", path.parent().unwrap_or(path).display().to_string()));
+    rows
+}
+
+/// The interesting part of the EXIF block, wherever in the file's beginning it is.
+fn camera(head: &mut [u8]) -> Vec<(&'static str, String)> {
+    let blocks = [b"Exif\0\0II*\0", b"Exif\0\0MM\0*"];
+    let start = (0..head.len().saturating_sub(10)).find(|i| blocks.iter().any(|b| head[*i..].starts_with(*b)));
+    let Some(tiff) = start.and_then(|s| Tiff::new(&mut head[s + 6..])) else {
+        return Vec::new();
+    };
+    let Some(main) = tiff.number(4, 4) else {
+        return Vec::new();
+    };
+    let photo = tiff.value(main, EXIF_TABLE).unwrap_or(main);
+    let text = |table: usize, tag: usize| {
+        let entry = tiff.entry(table, tag)?;
+        let length = tiff.number(entry + 4, 4)?;
+        let at = if length > 4 { tiff.number(entry + 8, 4)? } else { entry + 8 };
+        let text = String::from_utf8_lossy(tiff.data.get(at..at.checked_add(length)?)?);
+        let text = text.trim_matches(['\0', ' ']).to_string();
+        (!text.is_empty()).then_some(text)
+    };
+    let ratio = |tag: usize| {
+        let at = tiff.value(photo, tag)?;
+        let (a, b) = (tiff.number(at, 4)? as f64, tiff.number(at + 4, 4)? as f64);
+        (a > 0.0 && b > 0.0).then_some(a / b)
+    };
+    let mut rows = Vec::new();
+    if let Some(taken) = text(photo, 0x9003).or_else(|| text(main, 0x0132)) {
+        // 2024:05:31 18:20:00
+        let (date, time) = taken.split_once(' ').unwrap_or((&taken, ""));
+        rows.push(("Taken", format!("{} {time}", date.replace(':', "-"))));
+    }
+    if let Some(model) = text(main, 0x0110) {
+        let make = text(main, 0x010F).unwrap_or_default();
+        let known = model.to_lowercase().starts_with(&make.to_lowercase());
+        rows.push(("Camera", if known { model } else { format!("{make} {model}") }));
+    }
+    rows.extend(text(photo, 0xA434).map(|lens| ("Lens", lens)));
+    let exposure = [
+        ratio(0x829A).map(|t| if t < 0.4 { format!("1/{:.0} s", 1.0 / t) } else { format!("{t:.1} s") }),
+        ratio(0x829D).map(|f| format!("f/{f:.1}")),
+        tiff.entry(photo, 0x8827).and_then(|e| tiff.number(e + 8, 2)).map(|iso| format!("ISO {iso}")),
+        ratio(0x920A).map(|mm| format!("{mm:.0} mm")),
+    ];
+    let exposure: Vec<_> = exposure.into_iter().flatten().collect();
+    if !exposure.is_empty() {
+        rows.push(("Exposure", exposure.join("  ·  ")));
+    }
+    rows
 }
 
 /// Turns a JPEG without touching its pixels, by changing the orientation cameras store. `None` where that can't be done.
@@ -321,7 +408,8 @@ mod tests {
         for (quarters, exif) in [(1, 6), (1, 3), (3, 6), (3, 1)] {
             turned = turn_jpeg(&turned, quarters).unwrap();
             assert_eq!(pixels(&turned), pixels(&original), "the pixels must not change");
-            let mut decoder = ImageReader::with_format(Cursor::new(&turned[..]), ImageFormat::Jpeg).into_decoder().unwrap();
+            let mut decoder =
+                ImageReader::with_format(Cursor::new(&turned[..]), ImageFormat::Jpeg).into_decoder().unwrap();
             assert_eq!(decoder.orientation().unwrap().to_exif(), exif);
         }
     }
@@ -363,12 +451,29 @@ mod tests {
     fn hidden_previews_are_blanked() {
         // one table with an orientation, then one with a 4-byte thumbnail
         let mut exif = b"II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\x1a\0\0\0".to_vec();
-        exif.extend(b"\x02\0\x01\x02\x04\0\x01\0\0\0\x38\0\0\0\x02\x02\x04\0\x01\0\0\0\x04\0\0\0\0\0\0\0\xAA\xBB\xCC\xDD");
+        exif.extend(
+            b"\x02\0\x01\x02\x04\0\x01\0\0\0\x38\0\0\0\x02\x02\x04\0\x01\0\0\0\x04\0\0\0\0\0\0\0\xAA\xBB\xCC\xDD",
+        );
         assert_eq!(exif.len(), 0x3c);
         clean(&mut exif).unwrap();
         assert_eq!(exif[18], 1);
         assert_eq!((&exif[22..26], &exif[0x38..]), (&[0u8; 4][..], &[0u8; 4][..]));
         assert!(clean(&mut b"garbage".to_vec()).is_none());
+    }
+
+    #[test]
+    fn camera_details() {
+        let mut exif = b"....Exif\0\0MM\0*\0\0\0\x08\0\x03".to_vec();
+        exif.extend(
+            b"\x01\x0F\0\x02\0\0\0\x04Abc\0\x01\x10\0\x02\0\0\0\x03X1\0\0\x87\x69\0\x04\0\0\0\x01\0\0\0\x32\0\0\0\0",
+        );
+        exif.extend(b"\0\x02\x82\x9A\0\x05\0\0\0\x01\0\0\0\x50\x88\x27\0\x03\0\0\0\x01\0\x64\0\0\0\0\0\0");
+        exif.extend(b"\0\0\0\x01\0\0\0\xFA");
+        let rows = camera(&mut exif);
+        assert_eq!(rows, [("Camera", "Abc X1".to_string()), ("Exposure", "1/250 s  ·  ISO 100".to_string())]);
+        for cut in 0..exif.len() {
+            camera(&mut exif[..cut].to_vec()); // must not panic
+        }
     }
 
     #[test]

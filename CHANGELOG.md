@@ -4,6 +4,21 @@ All notable changes to Fast Photo Viewer are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-23
+
+### Added
+
+- **HDR.** Phone photos with a gain map (Ultra HDR JPEG, HEIC), PQ and HLG pictures (AVIF, HEIC, JPEG XL, PNG), EXR, Radiance HDR and Windows' HDR screenshots use the brightness of an HDR screen. On other screens the bright parts are toned down instead of cut off.
+- **A new settings page** with four parts: Viewing, Default app, Updates and About. New choices: HDR, what the mouse wheel does, start in full screen, black background.
+- **Details** (`I`): size, date, camera, lens and exposure.
+- `Ctrl` and the mouse wheel go to the next picture.
+- `scripts/benchmark.ps1` and `--browse`, to measure opening and browsing.
+
+### Changed
+
+- Opens about a tenth faster: Windows' text input is no longer loaded for a window that takes no text.
+- **Default app** shows the everyday types with a tick for each one that opens here, and follows along while you choose in Windows. The setup's last page leads there.
+
 ## [1.1.0] - 2026-12-23
 
 ### Added

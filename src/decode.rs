@@ -1,7 +1,8 @@
-//! File bytes -> premultiplied sRGB pixels. Every common format is decoded by a Rust library; whatever those can't
+//! File bytes -> premultiplied sRGB pixels, or light for HDR pictures on HDR screens (hdr.rs). Every common format is decoded by a Rust library; whatever those can't
 //! read (camera RAW, JPEG XR, odd files) is offered to the codecs installed in Windows.
 
 use std::io::Cursor;
+use std::panic::AssertUnwindSafe;
 use std::path::Path;
 use std::sync::LazyLock;
 use std::time::Duration;
@@ -11,11 +12,13 @@ use image::metadata::Orientation;
 use image::{AnimationDecoder, DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits};
 use rayon::prelude::*;
 
+use crate::hdr::{self, Screen, Transfer};
+
 /// What the folder list, the open dialog and the installer treat as a picture.
 pub const EXTENSIONS: &[&str] = &[
-    "jpg", "jpeg", "jpe", "jfif", "png", "apng", "webp", "gif", "bmp", "dib", "avif", "heic", "heif", "hif", "jxl", "tif",
-    "tiff", "svg", "svgz", "ico", "tga", "dds", "psd", "qoi", "hdr", "exr", "pbm", "pgm", "ppm", "pnm", "pam", "ff", "jxr",
-    "wdp", "dng", "cr2", "cr3", "nef", "arw", "orf", "rw2", "raf", "pef", "srw",
+    "jpg", "jpeg", "jpe", "jfif", "png", "apng", "webp", "gif", "bmp", "dib", "avif", "heic", "heif", "hif", "jxl",
+    "tif", "tiff", "svg", "svgz", "ico", "tga", "dds", "psd", "qoi", "hdr", "exr", "pbm", "pgm", "ppm", "pnm", "pam",
+    "ff", "jxr", "wdp", "dng", "cr2", "cr3", "nef", "arw", "orf", "rw2", "raf", "pef", "srw",
 ];
 
 /// Camera RAW: often a TIFF whose first picture is a tiny thumbnail, so these go straight to Windows.
@@ -26,8 +29,9 @@ const MAX_BYTES: u64 = 4 << 30;
 pub struct Pixels {
     pub width: u32,
     pub height: u32,
-    /// RGBA, 8 bits, premultiplied.
+    /// RGBA, premultiplied: 8 bits of sRGB each, or half floats of light if `wide`.
     pub rgba: Vec<u8>,
+    pub wide: bool,
     pub transparent: bool,
 }
 
@@ -78,12 +82,14 @@ pub struct Decoded {
     pub size: (f32, f32),
     pub turn: Turn,
     pub animated: bool,
+    /// The file has more than a normal screen can show.
+    pub hdr: bool,
 }
 
 impl Decoded {
     fn still(pixels: Pixels) -> Self {
         let size = (pixels.width as f32, pixels.height as f32);
-        Decoded { pixels, size, turn: Turn::default(), animated: false }
+        Decoded { pixels, size, turn: Turn::default(), animated: false, hdr: false }
     }
 }
 
@@ -102,58 +108,72 @@ pub fn is_picture(path: &Path) -> bool {
     EXTENSIONS.contains(&extension(path).as_str())
 }
 
-pub fn decode_file(path: &Path) -> Res<Decoded> {
+/// `screen` is only asked for HDR pictures: finding out takes a moment that other pictures should not wait for.
+pub fn decode_file(path: &Path, screen: &dyn Fn() -> Screen) -> Res<Decoded> {
     let ext = extension(path);
     if RAW.contains(&ext.as_str()) {
-        return windows_codec(path)
-            .map_err(|_| "Windows has no codec for this camera file. Install “Raw Image Extension” from the Microsoft Store.".into());
+        return windows_codec(path, screen).map_err(|_| {
+            "Windows has no codec for this camera file. Install “Raw Image Extension” from the Microsoft Store.".into()
+        });
     }
     let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
     if bytes.is_empty() {
         return Err("The file is empty.".into());
     }
     // a broken file may make a decoder panic: that is an error like any other
-    let result = std::panic::catch_unwind(|| decode(&bytes, &ext)).unwrap_or_else(|e| Err(unreadable(e)));
-    result.or_else(|e| windows_codec(path).map_err(|_| e))
+    let result = std::panic::catch_unwind(AssertUnwindSafe(|| decode(&bytes, &ext, screen)))
+        .unwrap_or_else(|e| Err(unreadable(e)));
+    result.or_else(|e| windows_codec(path, screen).map_err(|_| e))
 }
 
 /// Picks the decoder from the content, not the file name: a .jpg that is really a WebP opens fine.
-fn decode(bytes: &[u8], ext: &str) -> Res<Decoded> {
+pub fn decode(bytes: &[u8], ext: &str, screen: &dyn Fn() -> Screen) -> Res<Decoded> {
     let head = &bytes[..bytes.len().min(4096)];
     if head.starts_with(&[0xFF, 0xD8, 0xFF]) {
-        return jpeg(bytes).or_else(|_| general(bytes, ImageFormat::Jpeg));
+        return photo(bytes, screen);
     }
     if head.starts_with(&[0xFF, 0x0A]) || head.starts_with(b"\0\0\0\x0cJXL ") {
-        return jxl(bytes);
+        return jxl(bytes, screen);
     }
     if head.starts_with(b"8BPS") {
         return psd(bytes);
     }
     if head.get(4..8) == Some(b"ftyp") {
-        return heif(bytes);
+        return heif(bytes, screen);
     }
     if ext == "svg" || ext == "svgz" || (head.trim_ascii_start().starts_with(b"<") && contains(head, b"<svg")) {
         return svg(bytes);
     }
-    let format = image::guess_format(bytes)
-        .ok()
-        .or_else(|| ImageFormat::from_extension(ext))
-        .ok_or_else(|| unreadable(()))?;
-    general(bytes, format)
+    let format =
+        image::guess_format(bytes).ok().or_else(|| ImageFormat::from_extension(ext)).ok_or_else(|| unreadable(()))?;
+    general(bytes, format, screen)
 }
 
-fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+pub fn contains(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.windows(needle.len()).any(|w| w == needle)
 }
 
 // ---- the decoders ----
 
+/// A JPEG, brightened by its gain map if it has one and the screen can show it.
+fn photo(bytes: &[u8], screen: &dyn Fn() -> Screen) -> Res<Decoded> {
+    let mut photo = jpeg(bytes).or_else(|_| general(bytes, ImageFormat::Jpeg, screen))?;
+    if let Some(map) = hdr::gain_map(bytes) {
+        photo.hdr = true;
+        let screen = screen();
+        if screen.is_hdr()
+            && let Ok(gains) = jpeg(map.jpeg)
+        {
+            photo.pixels = map.apply(&photo.pixels, &gains.pixels, screen);
+        }
+    }
+    Ok(photo)
+}
+
 fn jpeg(bytes: &[u8]) -> Res<Decoded> {
     use zune_core::{bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions};
-    let options = DecoderOptions::new_fast()
-        .set_max_width(65535)
-        .set_max_height(65535)
-        .jpeg_set_out_colorspace(ColorSpace::RGBA);
+    let options =
+        DecoderOptions::new_fast().set_max_width(65535).set_max_height(65535).jpeg_set_out_colorspace(ColorSpace::RGBA);
     let mut decoder = zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(bytes), options);
     decoder.decode_headers().map_err(unreadable)?;
     if matches!(decoder.input_colorspace(), Some(ColorSpace::CMYK | ColorSpace::YCCK)) {
@@ -168,11 +188,11 @@ fn jpeg(bytes: &[u8]) -> Res<Decoded> {
         to_srgb(&mut rgba, &icc);
     }
     let turn = decoder.exif().and_then(|e| Orientation::from_exif_chunk(e)).map(Turn::from).unwrap_or_default();
-    let pixels = Pixels { width: width as u32, height: height as u32, rgba, transparent: false };
+    let pixels = Pixels { width: width as u32, height: height as u32, rgba, wide: false, transparent: false };
     Ok(Decoded { turn, ..Decoded::still(pixels) })
 }
 
-fn general(bytes: &[u8], format: ImageFormat) -> Res<Decoded> {
+fn general(bytes: &[u8], format: ImageFormat, screen: &dyn Fn() -> Screen) -> Res<Decoded> {
     if let Some(mut frames) = Frames::open(bytes, format)
         && let Some((pixels, _)) = frames.next()
     {
@@ -186,6 +206,30 @@ fn general(bytes: &[u8], format: ImageFormat) -> Res<Decoded> {
     let turn = decoder.orientation().map(Turn::from).unwrap_or_default();
     let image = DynamicImage::from_decoder(decoder).map_err(unreadable)?;
     let (width, height) = (image.width(), image.height());
+    // HDR and EXR hold light
+    if matches!(image, DynamicImage::ImageRgb32F(_) | DynamicImage::ImageRgba32F(_)) {
+        let light = image.into_rgba32f().into_raw();
+        let light = light.as_chunks::<4>().0;
+        let hdr = light.par_iter().any(|p| p[..3].iter().any(|v| *v > 1.0));
+        let screen = if hdr { screen() } else { Screen::SDR };
+        let w = width as usize;
+        let pixels = hdr::develop(width, height, screen, |y, line| line.copy_from_slice(&light[y * w..][..w]));
+        return Ok(Decoded { turn, hdr, ..Decoded::still(pixels) });
+    }
+    if format == ImageFormat::Png
+        && let Some((matrix, transfer)) = png_light(bytes)
+    {
+        let stored = image.into_rgba16().into_raw();
+        let (stored, w) = (stored.as_chunks::<4>().0, width as usize);
+        let pixels = hdr::develop(width, height, screen(), |y, line| {
+            for (out, p) in line.iter_mut().zip(&stored[y * w..]) {
+                let p = p.map(|v| v as f32 / 65535.0);
+                let [r, g, b] = hdr::convert(transfer.light([p[0], p[1], p[2]]), matrix);
+                *out = [r, g, b, p[3]];
+            }
+        });
+        return Ok(Decoded { turn, hdr: true, ..Decoded::still(pixels) });
+    }
     let mut rgba = to_rgba8(image);
     if let Some(icc) = icc {
         to_srgb(&mut rgba, &icc);
@@ -199,23 +243,84 @@ fn limits() -> Limits {
     limits
 }
 
-fn heif(bytes: &[u8]) -> Res<Decoded> {
-    let image = heifer::decode_srgb_rgba8(bytes, &heifer::Options::new()).map_err(unreadable)?;
-    Ok(Decoded::still(finish(image.width, image.height, image.data)))
+/// The colour block (cICP) of an HDR PNG, such as a screenshot.
+fn png_light(bytes: &[u8]) -> Option<(Option<&'static [[f32; 3]; 3]>, Transfer)> {
+    let mut at = 8;
+    loop {
+        let length = u32::from_be_bytes(bytes.get(at..at + 4)?.try_into().ok()?) as usize;
+        match bytes.get(at + 4..at + 8)? {
+            b"cICP" => {
+                let code = bytes.get(at + 8..at + 10)?;
+                return Some((hdr::matrix(code[0] as u16), Transfer::from_code(code[1] as u16)?));
+            }
+            b"IDAT" => return None,
+            _ => at += length.checked_add(12)?,
+        }
+    }
 }
 
-fn jxl(bytes: &[u8]) -> Res<Decoded> {
+/// The colours a HEIC or AVIF is stored in, and whether it is HDR: its own light curve, or a gain map next to it.
+fn heif_light(bytes: &[u8]) -> (u16, bool) {
+    let head = &bytes[..bytes.len().min(1 << 16)];
+    let code = |at: usize| head.get(at..at + 2).map_or(0, |b| u16::from_be_bytes([b[0], b[1]]));
+    let colours: Vec<_> =
+        (0..head.len()).filter(|i| head[*i..].starts_with(b"nclx")).map(|i| (code(i + 4), code(i + 6))).collect();
+    let curve = colours.iter().any(|c| Transfer::from_code(c.1).is_some());
+    let p3: Vec<u8> = "Display P3".bytes().flat_map(|b| [0, b]).collect();
+    let primaries =
+        if contains(head, &p3) || contains(head, b"Display P3") { 12 } else { colours.first().map_or(1, |c| c.0) };
+    (primaries, curve || contains(head, b"hdrgainmap") || contains(head, b"tmap"))
+}
+
+fn heif(bytes: &[u8], screen: &dyn Fn() -> Screen) -> Res<Decoded> {
+    let (primaries, hdr) = heif_light(bytes);
+    let screen = if hdr { screen() } else { Screen::SDR };
+    if screen.is_hdr()
+        && let Ok(image) = heifer::decode_hdr_with_options(bytes, &heifer::Options::new(), screen.headroom)
+    {
+        let (light, w, matrix) = (image.data.as_chunks::<3>().0, image.width as usize, hdr::matrix(primaries));
+        let pixels = hdr::develop(image.width, image.height, screen, |y, line| {
+            for (out, p) in line.iter_mut().zip(&light[y * w..]) {
+                let [r, g, b] = hdr::convert(*p, matrix);
+                *out = [r, g, b, 1.0];
+            }
+        });
+        return Ok(Decoded { hdr, ..Decoded::still(pixels) });
+    }
+    let image = heifer::decode_srgb_rgba8(bytes, &heifer::Options::new()).map_err(unreadable)?;
+    Ok(Decoded { hdr, ..Decoded::still(finish(image.width, image.height, image.data)) })
+}
+
+fn jxl(bytes: &[u8], screen: &dyn Fn() -> Screen) -> Res<Decoded> {
     use jxl_oxide::{EnumColourEncoding, JxlImage, Moxcms, RenderingIntent};
     let mut image = JxlImage::read_with_defaults(Cursor::new(bytes)).map_err(unreadable)?;
     image.set_cms(Moxcms);
-    image.request_color_encoding(EnumColourEncoding::srgb(RenderingIntent::Relative));
+    let hdr = image.hdr_type().is_some();
+    let screen = if hdr { screen() } else { Screen::SDR };
+    image.request_color_encoding(if screen.is_hdr() {
+        EnumColourEncoding::bt2100_pq(RenderingIntent::Relative)
+    } else {
+        EnumColourEncoding::srgb(RenderingIntent::Relative) // rolls off highlights itself
+    });
     let render = image.render_frame(0).map_err(unreadable)?;
     let mut stream = render.stream();
     let (width, height, channels) = (stream.width(), stream.height(), stream.channels() as usize);
+    if screen.is_hdr() && channels >= 3 {
+        let mut data = vec![0f32; width as usize * height as usize * channels];
+        stream.write_to_buffer(&mut data);
+        let row = width as usize * channels;
+        let pixels = hdr::develop(width, height, screen, |y, line| {
+            for (out, p) in line.iter_mut().zip(data[y * row..][..row].chunks_exact(channels)) {
+                let [r, g, b] = hdr::convert(Transfer::Pq.light([p[0], p[1], p[2]]), hdr::matrix(9));
+                *out = [r, g, b, p.get(3).copied().unwrap_or(1.0)];
+            }
+        });
+        return Ok(Decoded { hdr, ..Decoded::still(pixels) });
+    }
     let mut data = vec![0u8; width as usize * height as usize * channels];
     stream.write_to_buffer(&mut data);
     let rgba = expand(&data, channels).ok_or("unexpected pixel layout")?;
-    Ok(Decoded::still(finish(width, height, rgba)))
+    Ok(Decoded { hdr, ..Decoded::still(finish(width, height, rgba)) })
 }
 
 /// The flattened picture Photoshop stores in every file (unless "Maximize compatibility" is off). Extra channels are
@@ -223,7 +328,8 @@ fn jxl(bytes: &[u8]) -> Res<Decoded> {
 fn psd(bytes: &[u8]) -> Res<Decoded> {
     const CUT: &str = "The Photoshop file is damaged.";
     let u16_at = |at: usize| bytes.get(at..at + 2).map(|b| u16::from_be_bytes([b[0], b[1]]) as usize).ok_or(CUT);
-    let u32_at = |at: usize| bytes.get(at..at + 4).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize).ok_or(CUT);
+    let u32_at =
+        |at: usize| bytes.get(at..at + 4).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize).ok_or(CUT);
     let (version, channels, height, width, depth, mode) =
         (u16_at(4)?, u16_at(12)?, u32_at(14)?, u32_at(18)?, u16_at(22)?, u16_at(24)?);
     let used = match mode {
@@ -274,7 +380,7 @@ fn psd(bytes: &[u8]) -> Res<Decoded> {
         };
         p[..3].copy_from_slice(&rgb);
     }
-    Ok(Decoded::still(Pixels { width: width as u32, height: height as u32, rgba, transparent: false }))
+    Ok(Decoded::still(Pixels { width: width as u32, height: height as u32, rgba, wide: false, transparent: false }))
 }
 
 /// PackBits: a count, then that many bytes as they are, or one byte to repeat.
@@ -315,25 +421,42 @@ fn svg(bytes: &[u8]) -> Res<Decoded> {
     resvg::render(&tree, fit, &mut pixmap.as_mut());
     let rgba = pixmap.take(); // already premultiplied
     let transparent = has_alpha(&rgba);
-    Ok(Decoded { size, ..Decoded::still(Pixels { width, height, rgba, transparent }) })
+    Ok(Decoded { size, ..Decoded::still(Pixels { width, height, rgba, wide: false, transparent }) })
 }
 
 /// The codecs installed in Windows (WIC).
-fn windows_codec(path: &Path) -> Res<Decoded> {
+fn windows_codec(path: &Path, screen: &dyn Fn() -> Screen) -> Res<Decoded> {
     use windows::Win32::Foundation::GENERIC_READ;
     use windows::Win32::Graphics::Imaging::*;
     use windows::Win32::System::Com::*;
-    use windows::core::HSTRING;
+    use windows::core::{GUID, HSTRING};
+    const LIGHT: [GUID; 8] = [
+        GUID_WICPixelFormat128bppRGBAFloat,
+        GUID_WICPixelFormat128bppPRGBAFloat,
+        GUID_WICPixelFormat128bppRGBFloat,
+        GUID_WICPixelFormat96bppRGBFloat,
+        GUID_WICPixelFormat64bppRGBAHalf,
+        GUID_WICPixelFormat64bppPRGBAHalf,
+        GUID_WICPixelFormat64bppRGBHalf,
+        GUID_WICPixelFormat48bppRGBHalf,
+    ];
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED); // stays for the life of this worker thread
         (|| {
             let factory: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
-            let decoder =
-                factory.CreateDecoderFromFilename(&HSTRING::from(path), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand)?;
+            let decoder = factory.CreateDecoderFromFilename(
+                &HSTRING::from(path),
+                None,
+                GENERIC_READ,
+                WICDecodeMetadataCacheOnDemand,
+            )?;
             let converter = factory.CreateFormatConverter()?;
+            let frame = decoder.GetFrame(0)?;
+            // floating point is how Windows saves HDR screenshots (.jxr)
+            let float = LIGHT.contains(&frame.GetPixelFormat()?);
             converter.Initialize(
-                &decoder.GetFrame(0)?,
-                &GUID_WICPixelFormat32bppPRGBA,
+                &frame,
+                if float { &GUID_WICPixelFormat128bppRGBAFloat } else { &GUID_WICPixelFormat32bppPRGBA },
                 WICBitmapDitherTypeNone,
                 None,
                 0.0,
@@ -341,10 +464,25 @@ fn windows_codec(path: &Path) -> Res<Decoded> {
             )?;
             let (mut width, mut height) = (0, 0);
             converter.GetSize(&mut width, &mut height)?;
+            if float {
+                let w = width as usize;
+                let mut light = vec![[0f32; 4]; w * height as usize];
+                let bytes = std::slice::from_raw_parts_mut(light.as_mut_ptr().cast(), size_of_val(&light[..]));
+                converter.CopyPixels(std::ptr::null(), width * 16, bytes)?;
+                let hdr = light.par_iter().any(|p| p[..3].iter().any(|v| *v > 1.01));
+                // 1 is 80 nits here, unless nothing is brighter: then it is just white
+                let (screen, scale) = if hdr { (screen(), 80.0 / hdr::WHITE) } else { (Screen::SDR, 1.0) };
+                let pixels = hdr::develop(width, height, screen, |y, line| {
+                    for (out, p) in line.iter_mut().zip(&light[y * w..]) {
+                        *out = [p[0] * scale, p[1] * scale, p[2] * scale, p[3]];
+                    }
+                });
+                return Ok(Decoded { hdr, ..Decoded::still(pixels) });
+            }
             let mut rgba = vec![0u8; width as usize * height as usize * 4];
             converter.CopyPixels(std::ptr::null(), width * 4, &mut rgba)?;
             let transparent = has_alpha(&rgba);
-            Ok(Decoded::still(Pixels { width, height, rgba, transparent }))
+            Ok(Decoded::still(Pixels { width, height, rgba, wide: false, transparent }))
         })()
         .map_err(|e: windows::core::Error| e.message())
     }
@@ -406,25 +544,8 @@ fn to_rgba8(image: DynamicImage) -> Vec<u8> {
         DynamicImage::ImageRgb8(i) => expand(i.as_raw(), 3).unwrap(),
         DynamicImage::ImageLuma8(i) => expand(i.as_raw(), 1).unwrap(),
         DynamicImage::ImageLumaA8(i) => expand(i.as_raw(), 2).unwrap(),
-        // HDR and EXR hold linear light
-        i @ (DynamicImage::ImageRgb32F(_) | DynamicImage::ImageRgba32F(_)) => {
-            let linear = i.into_rgba32f().into_raw();
-            let mut rgba = vec![0u8; linear.len()];
-            rgba.par_chunks_mut(CHUNK * 4).zip(linear.par_chunks(CHUNK * 4)).for_each(|(out, src)| {
-                for (o, s) in out.as_chunks_mut::<4>().0.iter_mut().zip(src.as_chunks::<4>().0) {
-                    *o = [gamma(s[0]), gamma(s[1]), gamma(s[2]), (s[3].clamp(0.0, 1.0) * 255.0 + 0.5) as u8];
-                }
-            });
-            rgba
-        }
         other => other.into_rgba8().into_raw(),
     }
-}
-
-fn gamma(linear: f32) -> u8 {
-    let v = linear.clamp(0.0, 1.0); // NaN becomes 0 in the cast below
-    let s = if v <= 0.003_130_8 { v * 12.92 } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 };
-    (s * 255.0 + 0.5) as u8
 }
 
 /// Grey, grey + alpha, RGB or RGBA to RGBA.
@@ -450,7 +571,7 @@ fn has_alpha(rgba: &[u8]) -> bool {
 }
 
 /// Straight alpha to premultiplied, which is what the GPU blends.
-fn finish(width: u32, height: u32, mut rgba: Vec<u8>) -> Pixels {
+pub fn finish(width: u32, height: u32, mut rgba: Vec<u8>) -> Pixels {
     let transparent = has_alpha(&rgba);
     if transparent {
         rgba.par_chunks_mut(CHUNK * 4).for_each(|c| {
@@ -462,7 +583,7 @@ fn finish(width: u32, height: u32, mut rgba: Vec<u8>) -> Pixels {
             }
         });
     }
-    Pixels { width, height, rgba, transparent }
+    Pixels { width, height, rgba, wide: false, transparent }
 }
 
 /// Converts from the picture's colour profile (iPhone photos are Display P3, for example). sRGB is left alone.
@@ -472,12 +593,15 @@ fn to_srgb(rgba: &mut [u8], icc: &[u8]) {
     if contains(icc, b"sRGB") || contains(icc, &wide) {
         return;
     }
-    let Ok(profile) = ColorProfile::new_from_slice(icc) else { return };
+    let Ok(profile) = ColorProfile::new_from_slice(icc) else {
+        return;
+    };
     if profile.color_space != DataColorSpace::Rgb {
         return;
     }
     let srgb = ColorProfile::new_srgb();
-    let Ok(transform) = profile.create_transform_8bit(Layout::Rgba, &srgb, Layout::Rgba, TransformOptions::default()) else {
+    let Ok(transform) = profile.create_transform_8bit(Layout::Rgba, &srgb, Layout::Rgba, TransformOptions::default())
+    else {
         return;
     };
     rgba.par_chunks_mut(CHUNK * 4).for_each(|chunk| {
@@ -489,6 +613,10 @@ fn to_srgb(rgba: &mut [u8], icc: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn decode(bytes: &[u8], ext: &str) -> Res<Decoded> {
+        super::decode(bytes, ext, &|| Screen::SDR)
+    }
     use image::{Rgba, RgbaImage};
 
     /// Left half red, right half blue, bottom row green: enough to see colour, order and orientation.
@@ -530,8 +658,15 @@ mod tests {
         use ImageFormat::*;
         let rgb = || DynamicImage::ImageRgb8(DynamicImage::ImageRgba8(sample()).into_rgb8());
         for (format, ext) in [
-            (Jpeg, "jpg"), (Png, "png"), (Gif, "gif"), (WebP, "webp"), (Bmp, "bmp"), (Tiff, "tif"), (Tga, "tga"),
-            (Pnm, "ppm"), (Qoi, "qoi"),
+            (Jpeg, "jpg"),
+            (Png, "png"),
+            (Gif, "gif"),
+            (WebP, "webp"),
+            (Bmp, "bmp"),
+            (Tiff, "tif"),
+            (Tga, "tga"),
+            (Pnm, "ppm"),
+            (Qoi, "qoi"),
         ] {
             check(&encode(format, rgb()), ext);
         }
@@ -558,17 +693,68 @@ mod tests {
         check(&heifer::encode_rgb8(64, 48, &rgb, &options.with_codec(heifer::EncodeCodec::Av1)).unwrap(), "avif");
     }
 
+    /// Like an iPhone photo: a normal picture and a gain map, four times brighter on the right.
+    #[test]
+    fn heic_with_a_gain_map() {
+        let options = heifer::EncodeOptions::new().with_quality(95);
+        let base = heifer::decode(&heifer::encode_rgb8(64, 64, &[188; 64 * 64 * 3], &options).unwrap()).unwrap();
+        let mut light =
+            heifer::decode_hdr(&heifer::encode_rgb8(64, 64, &[188; 64 * 64 * 3], &options).unwrap()).unwrap();
+        light
+            .data
+            .as_chunks_mut::<3>()
+            .0
+            .iter_mut()
+            .enumerate()
+            .filter(|(i, _)| i % 64 >= 32)
+            .for_each(|(_, p)| p.iter_mut().for_each(|v| *v *= 4.0));
+        light.headroom = 4.0;
+        let file = heifer::encode_hdr(&base, &light, &options).unwrap();
+        assert!(!decode(&file, "heic").unwrap().pixels.wide);
+        let d = super::decode(&file, "heic", &|| Screen { headroom: 6.0, white: 1.0 }).unwrap();
+        assert!(d.hdr && d.pixels.wide);
+        let at = |x: usize| {
+            half::f16::from_le_bytes([d.pixels.rgba[(32 * 64 + x) * 8], d.pixels.rgba[(32 * 64 + x) * 8 + 1]]).to_f32()
+        };
+        assert!((at(8) - 0.5).abs() < 0.05 && (at(56) - 2.0).abs() < 0.2, "{} {}", at(8), at(56));
+    }
+
     #[test]
     fn jpeg_xl() {
         // the example picture from jxl-oxide's documentation
         let bytes = [
-            0xff, 0x0a, 0x30, 0x54, 0x10, 0x09, 0x08, 0x06, 0x01, 0x00, 0x78, 0x00, 0x4b, 0x38, 0x41, 0x3c, 0xb6, 0x3a, 0x51,
-            0xfe, 0x00, 0x47, 0x1e, 0xa0, 0x85, 0xb8, 0x27, 0x1a, 0x48, 0x45, 0x84, 0x1b, 0x71, 0x4f, 0xa8, 0x3e, 0x8e, 0x30,
-            0x03, 0x92, 0x84, 0x01,
+            0xff, 0x0a, 0x30, 0x54, 0x10, 0x09, 0x08, 0x06, 0x01, 0x00, 0x78, 0x00, 0x4b, 0x38, 0x41, 0x3c, 0xb6, 0x3a,
+            0x51, 0xfe, 0x00, 0x47, 0x1e, 0xa0, 0x85, 0xb8, 0x27, 0x1a, 0x48, 0x45, 0x84, 0x1b, 0x71, 0x4f, 0xa8, 0x3e,
+            0x8e, 0x30, 0x03, 0x92, 0x84, 0x01,
         ];
         let d = decode(&bytes, "jxl").unwrap();
         assert!(d.pixels.width > 0 && d.pixels.rgba.len() == (d.pixels.width * d.pixels.height * 4) as usize);
         assert!(d.pixels.rgba.iter().any(|v| *v != d.pixels.rgba[0]));
+    }
+
+    /// White at 1000 nits, in every format that can say so.
+    #[test]
+    fn hdr_pictures() {
+        let screen = || Screen { headroom: 6.0, white: 2.0 };
+        let first = |bytes: &[u8], ext: &str| {
+            let d = super::decode(bytes, ext, &screen).unwrap();
+            assert!(d.hdr && d.pixels.wide, "{ext}");
+            let sdr = decode(bytes, ext).unwrap();
+            assert!(sdr.hdr && !sdr.pixels.wide && sdr.pixels.rgba[0] > 240, "{ext}: {:?}", &sdr.pixels.rgba[..4]);
+            half::f16::from_le_bytes([d.pixels.rgba[0], d.pixels.rgba[1]]).to_f32()
+        };
+        let light = image::Rgb32FImage::from_pixel(8, 8, image::Rgb([1000.0 / 203.0; 3]));
+        for (format, ext) in [(ImageFormat::OpenExr, "exr"), (ImageFormat::Hdr, "hdr")] {
+            let got = first(&encode(format, DynamicImage::ImageRgb32F(light.clone())), ext);
+            assert!((got - 9.85).abs() < 0.2, "{ext}: {got}");
+        }
+        // PQ stores 1000 nits as 0.7518
+        let grey = image::ImageBuffer::from_pixel(8, 8, image::Rgb([(0.7518 * 65535.0) as u16; 3]));
+        let mut png = encode(ImageFormat::Png, DynamicImage::ImageRgb16(grey));
+        png.splice(33..33, *b"\0\0\0\x04cICP\x09\x10\0\x01\0\0\0\0"); // after the header, checksum unread
+        assert_eq!(png_light(&png).map(|l| l.1), Some(Transfer::Pq));
+        let got = first(&png, "png");
+        assert!((got - 9.85).abs() < 0.2, "png: {got}");
     }
 
     #[test]
@@ -652,7 +838,7 @@ mod tests {
         let png = encode(ImageFormat::Png, DynamicImage::ImageRgba8(sample()));
         assert!(decode(&png[..40], "png").is_err());
         assert!(decode(b"hello there", "jpg").is_err());
-        let missing = decode_file(Path::new("no such file.png"));
+        let missing = decode_file(Path::new("no such file.png"), &|| Screen::SDR);
         assert!(missing.is_err());
     }
 }

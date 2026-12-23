@@ -159,7 +159,7 @@ fn now() -> u32 {
 }
 
 pub fn automatic() -> bool {
-    shell::read_number(shell::AUTO_UPDATE) != Some(0)
+    shell::Preferences::load().auto_update
 }
 
 /// The daily check. An update found earlier is reported again without asking GitHub.
@@ -186,11 +186,14 @@ pub fn page(version: &str) -> String {
 
 /// Downloads the setup and checks it.
 pub fn download(version: &str, progress: impl FnMut(u32)) -> Res<PathBuf> {
-    let (name, sums) =
-        (format!("fast-photo-viewer-{version}-windows-x64-setup.exe"), format!("fast-photo-viewer-{version}-SHA256SUMS.txt"));
+    let (name, sums) = (
+        format!("fast-photo-viewer-{version}-windows-x64-setup.exe"),
+        format!("fast-photo-viewer-{version}-SHA256SUMS.txt"),
+    );
     let get = |file: &str| request(w!("GET"), &format!("{RELEASES}/download/v{version}/{file}"), true);
     let sums = get(&sums)?.body(1 << 16, |_| {})?;
-    let expected = checksum_of(&String::from_utf8_lossy(&sums), &name).ok_or("The release has no checksum for its setup.")?;
+    let expected =
+        checksum_of(&String::from_utf8_lossy(&sums), &name).ok_or("The release has no checksum for its setup.")?;
     let setup = get(&name)?.body(200 << 20, progress)?;
     if sha256(&setup) != expected {
         return Err("The download is damaged, so it was not installed. Try again.".into());
@@ -218,7 +221,8 @@ pub fn install(setup: &Path, open: Option<&Path>) -> Res<()> {
 
 /// A line of `sha256sum`: the hash, two spaces, the name.
 fn checksum_of(sums: &str, name: &str) -> Option<String> {
-    sums.lines().find_map(|l| l.trim_end().split_once("  ").filter(|(_, n)| *n == name).map(|(hash, _)| hash.to_lowercase()))
+    sums.lines()
+        .find_map(|l| l.trim_end().split_once("  ").filter(|(_, n)| *n == name).map(|(hash, _)| hash.to_lowercase()))
 }
 
 fn sha256(data: &[u8]) -> String {

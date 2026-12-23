@@ -7,6 +7,8 @@ One window, a few background threads, no framework.
 | [`src/main.rs`](../src/main.rs) | The window: keys, mouse, menu, zoom and position, which file is shown |
 | [`src/loader.rs`](../src/loader.rs) | Background threads: decoding ahead, listing the folder, playing animations |
 | [`src/decode.rs`](../src/decode.rs) | File → sRGB pixels, one function per family of formats |
+| [`src/hdr.rs`](../src/hdr.rs) | HDR: light curves, phone gain maps, fitting highlights to the screen |
+| [`src/settings.rs`](../src/settings.rs) | The settings page |
 | [`src/gpu.rs`](../src/gpu.rs) | Direct3D 11 textures and Direct2D drawing |
 | [`src/edit.rs`](../src/edit.rs) | Saving turned and cropped copies |
 | [`src/shell.rs`](../src/shell.rs) | Recycle bin, clipboard, dialogs, Explorer, default app, the registry |
@@ -43,7 +45,15 @@ One window, a few background threads, no framework.
 
 ## Colours
 
-Embedded profiles (Display P3, Adobe RGB, …) are converted to sRGB. The monitor's own profile is not applied, and HDR pictures are shown in SDR.
+Embedded profiles (Display P3, Adobe RGB, …) are converted to sRGB. The monitor's own profile is not applied.
+
+## HDR
+
+- The screen is asked only when an HDR picture turns up (`IDXGIOutput6`, and Windows' brightness for normal content), so other pictures don't pay for it.
+- On an HDR screen the picture becomes half floats of light (scRGB) and the window's buffers switch to the same format while it is shown. White sits where Windows puts the white of other apps; what is brighter goes up to what the screen can do.
+- Highlights beyond the screen's limit are bent into the top of its range, not cut off. On a normal screen that limit is white.
+- A phone's gain map is applied as far as the screen reaches. On a normal screen the normal picture is shown as it is.
+- Moving to another screen or switching HDR in Windows makes the HDR pictures again.
 
 ## Windows codecs
 
@@ -56,9 +66,13 @@ What the Rust decoders can't read is offered to the codecs installed in Windows.
 - A copy without the setup's uninstaller next to it (built from source) opens the release page instead.
 - The file names are part of this: installed copies look for them.
 
+## Default app
+
+Windows signs each choice (`UserChoice`) and ignores or undoes any made elsewhere. Only browsers get a button for everything at once. The "open with" question an app can show offers just "Just once". So the app opens its own page in Windows' settings and shows what is still missing.
+
 ## Settings
 
-`HKEY_CURRENT_USER\Software\Akulav\Fast Photo Viewer`: window position, `AutoUpdate` (0 = off), the last check and its answer. The uninstaller removes it.
+`HKEY_CURRENT_USER\Software\Akulav\Fast Photo Viewer`: window position, `Hdr`, `WheelZooms`, `FullScreen`, `Black`, `AutoUpdate` (1 = on, 0 = off), the last check and its answer. The uninstaller removes it.
 
 ## Measuring
 
@@ -66,4 +80,6 @@ What the Rust decoders can't read is offered to the codecs installed in Windows.
 fast-photo-viewer.exe --time photo.jpg | Out-String
 ```
 
-prints how long after launch the picture was on screen, and closes.
+prints how long after launch the picture was on screen, and closes. `--browse` goes through the whole folder and prints how long each picture took. `scripts\benchmark.ps1 <folder> [-Compare <other exe>]` does both many times.
+
+What the start is made of: the graphics driver takes about half. The window's thread turns off text input (`ImmDisableIME`), which saved 14 of 92 ms; the Open dialog runs on its own thread, where text input still works.
